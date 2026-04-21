@@ -1,0 +1,20 @@
+[project]
+name = "mousika"
+version = "0.1.0"
+description = "Scenario Pack system"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "markdown-it-py>=3.0.0",
+    "oauth-cli-kit>=0.1.3",
+]
+
+[project.scripts]
+mousika = "mousika.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+package = true

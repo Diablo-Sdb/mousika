@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from .providers import LLMGenerateRequest, LLMGenerationResult, LLMProvider, OpenAICodexProvider
+
+class LLMClient:
+    def __init__(
+        self,
+        *,
+        cwd: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        system_prompt: str | None = None,
+        developer_prompt: str | None = None,
+        model_provider: str | None = None,
+        sandbox: str | None = None,
+        tools: list[Any] | None = None,
+        skills: list[Any] | None = None,
+        output_schema: Any | None = None,
+        sandbox_policy: Any | None = None,
+        service_tier: str | None = None,
+        summary: str | None = None,
+        session_config: dict[str, Any] | None = None,
+        session_options: dict[str, Any] | None = None,
+        run_options: dict[str, Any] | None = None,
+        provider: LLMProvider | None = None,
+    ) -> None:
+        self._provider = provider or OpenAICodexProvider.from_env()
+        self._owns_provider = provider is None
+        self.model = model
+        self.cwd = cwd
+        self.reasoning_effort = reasoning_effort
+        self.system_prompt = system_prompt
+        self.developer_prompt = developer_prompt
+        self.model_provider = model_provider
+        self.sandbox = sandbox
+        self.tools = list(tools or [])
+        self.skills = list(skills or [])
+        self.output_schema = output_schema
+        self.sandbox_policy = sandbox_policy
+        self.service_tier = service_tier
+        self.summary = summary
+        self.session_config = dict(session_config or {})
+        self.session_options = dict(session_options or {})
+        self.run_options = dict(run_options or {})
+
+    def __enter__(self) -> LLMClient:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
+    @classmethod
+    def from_env(cls, *, provider: LLMProvider | None = None) -> LLMClient:
+        return cls(
+            cwd=os.getenv("OPENAI_CODEX_CWD"),
+            model=os.getenv("OPENAI_CODEX_DEFAULT_MODEL"),
+            reasoning_effort=os.getenv("OPENAI_CODEX_REASONING_EFFORT"),
+            provider=provider,
+        )
+
+    def close(self) -> None:
+        if self._owns_provider and hasattr(self._provider, "close"):
+            self._provider.close()
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        output_schema: Any | None = None,
+        summary: str | None = None,
+        run_options: dict[str, Any] | None = None,
+    ) -> LLMGenerationResult:
+        request = LLMGenerateRequest(
+            prompt=prompt,
+            model=self.model,
+            reasoning_effort=self.reasoning_effort,
+            system_prompt=self.system_prompt,
+            developer_prompt=self.developer_prompt,
+            tools=list(self.tools),
+            skills=list(self.skills),
+            output_schema=output_schema if output_schema is not None else self.output_schema,
+            summary=summary if summary is not None else self.summary,
+            cwd=self.cwd,
+            extra_options=_merge_dicts(
+                self.session_options,
+                _merge_dicts(
+                    self.run_options,
+                    _drop_none(
+                        model_provider=self.model_provider,
+                        sandbox=self.sandbox,
+                        sandbox_policy=self.sandbox_policy,
+                        service_tier=self.service_tier,
+                        config=self.session_config or None,
+                        **(run_options or {}),
+                    ),
+                ),
+            ) or {},
+        )
+        return self._provider.generate(request)
+
+
+def _drop_none(**kwargs: Any) -> dict[str, Any]:
+    return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def _merge_dicts(
+    base: dict[str, Any] | None,
+    override: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    merged: dict[str, Any] = {}
+    if base:
+        merged.update(base)
+    if override:
+        merged.update(override)
+    return merged or None

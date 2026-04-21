@@ -5,7 +5,6 @@ from typing import Any
 from .base import LLMGenerateRequest
 
 _SUPPORTED_EXTRA_OPTIONS = {
-    "conversation",
     "tool_choice",
     "output_schema_name",
 }
@@ -43,11 +42,8 @@ def build_codex_payload(
         "text": {"verbosity": verbosity},
         "parallel_tool_calls": True,
     }
-    if request.system_prompt:
-        payload["instructions"] = request.system_prompt
-    if request.developer_prompt:
-        payload["conversation"] = request.extra_options.get("conversation", "none")
-        payload["metadata"] = {"developer_prompt": request.developer_prompt}
+    if request.instructions:
+        payload["instructions"] = request.instructions
     if request.reasoning_effort:
         payload["reasoning"] = {"effort": request.reasoning_effort}
     if include_reasoning:

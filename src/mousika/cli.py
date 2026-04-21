@@ -20,9 +20,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     generate_parser.add_argument("prompt", help="Prompt to send to the LLM.")
     generate_parser.add_argument(
+        "--instructions",
         "--system-prompt",
-        dest="system_prompt",
-        help="Optional system prompt.",
+        dest="instructions",
+        help="Optional high-priority instructions.",
     )
     generate_parser.add_argument(
         "--timeout",
@@ -41,13 +42,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _generate_worker(
     prompt: str,
-    system_prompt: str | None,
+    instructions: str | None,
     result_queue: multiprocessing.Queue[tuple[str, str]],
 ) -> None:
     from mousika.llm import LLMClient
 
     try:
-        client = LLMClient(system_prompt=system_prompt)
+        client = LLMClient(instructions=instructions)
         result = client.generate(prompt)
     except Exception as exc:
         result_queue.put(("error", str(exc)))
@@ -59,13 +60,13 @@ def _generate_worker(
 def _run_generate_in_subprocess(
     prompt: str,
     *,
-    system_prompt: str | None,
+    instructions: str | None,
     timeout: float,
 ) -> tuple[str, str]:
     result_queue: multiprocessing.Queue[tuple[str, str]] = multiprocessing.Queue()
     process = multiprocessing.Process(
         target=_generate_worker,
-        args=(prompt, system_prompt, result_queue),
+        args=(prompt, instructions, result_queue),
     )
     process.start()
     process.join(None if timeout <= 0 else timeout)
@@ -87,12 +88,12 @@ def _run_generate_in_subprocess(
 def run_generate(
     prompt: str,
     *,
-    system_prompt: str | None = None,
+    instructions: str | None = None,
     timeout: float = 60.0,
 ) -> int:
     status, payload = _run_generate_in_subprocess(
         prompt,
-        system_prompt=system_prompt,
+        instructions=instructions,
         timeout=timeout,
     )
 
@@ -138,7 +139,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "generate":
         return run_generate(
             args.prompt,
-            system_prompt=args.system_prompt,
+            instructions=args.instructions,
             timeout=args.timeout,
         )
 

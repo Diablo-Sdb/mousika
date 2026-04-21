@@ -1,4 +1,9 @@
 from .client import LLMClient
+from .prompts import (
+    PromptBuilder,
+    PromptSection,
+    PromptSpec,
+)
 from .providers import (
     CodexProviderResponse,
     CodexToolCall,
@@ -15,6 +20,9 @@ from .providers import (
 
 __all__ = [
     "LLMClient",
+    "PromptBuilder",
+    "PromptSection",
+    "PromptSpec",
     "CodexProviderResponse",
     "CodexToolCall",
     "LLMGenerateRequest",

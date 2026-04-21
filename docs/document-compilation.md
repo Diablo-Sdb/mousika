@@ -15,16 +15,21 @@ Document Compilation 是把人工编写的 Markdown 文档集编译为结构化�
 - `ScenarioContext`：描述本轮编译任务的场景边界。
 - `DocumentSet`：统一转换为 Markdown 的文档集合。
  
+当一次输入包含多个文档时，编译入口可以按批次接收整个 `DocumentSet`，但 `Document Outline Extraction` 必须按单文档执行。
+每一轮 extraction 只处理一个文档对应的 `DocTree`，并只产出一个 `DocumentOutline`，以保证文档级上下文隔离。
+
 ```yaml
 ScenarioContext:
   compile_id: CMP-001
   scenario_hint: production_deployment
   description: 这批文档是在不同生产系统上进行生产部署的方案文档
- 
+
 DocumentSet:
   documents:
-    - doc_id: DOC-001
-      title: 系统A生产部署方案
+    - doc_id: 6b0d8470-8f8c-4f4b-8df8-a7e83c71d8f6
+      doc_name: deploy-plan.md
+      doc_path: docs/deploy-plan.md
+      summary: 系统A生产部署方案
       markdown: |
         ## 部署前检查
         部署前确认目标机器磁盘空间充足。
@@ -58,26 +63,33 @@ Document Compilation 由两个核心阶段组成，并可在后续继续接入�
 ### 4.1 DocTree
  
 `DocTree` 是 Markdown 解析后的结构化结果，保留后续流程需要消费的节点内容，但不做语义判断。
- 
+
 ```yaml
 DocTree:
-  doc_id: DOC-001
+  doc_id: 6b0d8470-8f8c-4f4b-8df8-a7e83c71d8f6
+  doc_name: deploy-plan.md
+  doc_path: docs/deploy-plan.md
+  summary: 系统A生产部署方案
   root:
-    node_id: N0
+    node_id: 550e8400-e29b-41d4-a716-446655440000
     node_type: document
     children:
-      - node_id: N1
+      - node_id: 550e8400-e29b-41d4-a716-446655440001
         node_type: heading
         level: 2
         content: 部署前检查
-      - node_id: N2
+      - node_id: 550e8400-e29b-41d4-a716-446655440002
         node_type: paragraph
         content_type: text
         content: 部署前确认目标机器磁盘空间充足。
 ```
- 
+
 关键字段：
- 
+
+- `doc_id`：文档的全局唯一 ID。
+- `doc_name`：文档名称或文件名。
+- `doc_path`：文档存储位置，可选。
+- `summary`：文档用途或内容摘要，可选。
 - `node_type`：节点的结构角色，如标题、段落、列表、表格、代码块。
 - `content_type`：节点内容的数据类型，如 `text`、`sheet`、`code`、`container`。
 - `content`：归一化后的正文或代码内容。
@@ -95,13 +107,13 @@ DocTree:
  
 ```yaml
 DocumentOutline:
-  doc_id: DOC-001
+  doc_id: 6b0d8470-8f8c-4f4b-8df8-a7e83c71d8f6
   stages:
     - stage_id: ST-001
       stage_name: precheck
       summary: 升级前检查
       trace_refs:
-        - DOC-001#N1
+        - 550e8400-e29b-41d4-a716-446655440001
   steps:
     - stage_id: ST-001
       goal: 确认当前版本与目标版本是否兼容
@@ -111,7 +123,7 @@ DocumentOutline:
         - name: target_version
           source: input
       trace_refs:
-        - DOC-001#N2
+        - 550e8400-e29b-41d4-a716-446655440002
   knowledge_needs:
     - need_id: KN-001
       step_goal: 确认当前版本与目标版本是否兼容
@@ -121,7 +133,7 @@ DocumentOutline:
         - current_version
         - target_version
       trace_refs:
-        - DOC-001#N2
+        - 550e8400-e29b-41d4-a716-446655440002
 ```
  
 ## 5. 核心数据结构
@@ -140,8 +152,11 @@ ScenarioContext:
 ```yaml
 DocTree:
   doc_id: string
+  doc_name: string
+  doc_path: string?
+  summary: string?
   root: DocNode
- 
+
 DocNode:
   node_id: string
   node_type: document | heading | paragraph | bullet_list | ordered_list | list_item | code_block | table | quote
@@ -179,7 +194,7 @@ StageUnit:
 - `stage_id`：唯一 ID。
 - `stage_name`：归一化阶段名。
 - `summary`：该阶段的简要概括。
-- `trace_refs`：对应的 `DocTree` 节点引用。
+- `trace_refs`：该阶段对应的原文节点 `node_id` 列表，作用域限定在当前 `DocumentOutline.doc_id` 内。
  
 #### 5.3.3 Step
  
@@ -200,7 +215,7 @@ Step:
 - `info`：完成该步骤所需的信息项列表。
 - `info.name`：信息项名称。
 - `info.source`：信息来源，只允许 `input`、`kb`、`derived`。
-- `trace_refs`：原文位置。
+- `trace_refs`：该步骤对应的原文节点 `node_id` 列表，作用域限定在当前 `DocumentOutline.doc_id` 内。
  
 #### 5.3.4 KnowledgeNeedUnit
  
@@ -221,7 +236,7 @@ KnowledgeNeedUnit:
 - `intent`：需要哪类知识。
 - `subject`：知识需求对象。
 - `required_facts`：这类知识通常依赖哪些事实。
-- `trace_refs`：原文位置。
+- `trace_refs`：该知识需求对应的原文节点 `node_id` 列表，作用域限定在当前 `DocumentOutline.doc_id` 内。
  
 ### 5.4 CompileArtifacts
  
@@ -270,9 +285,17 @@ goal = 确认当前版本与目标版本是否兼容
 ### 6.5 原文只做 trace，不做 knowledge source
  
 每个 unit 只记录它来自 `DocTree` 哪些节点。
+`trace_refs` 只保存当前 `DocumentOutline.doc_id` 作用域内的 `node_id`，不重复包含 `doc_id`。
 这些引用只是 trace，不代表知识依据。
  
-### 6.6 阶段提取
+### 6.6 文档级上下文隔离
+ 
+`Document Outline Extraction` 以单文档为处理单位。
+即使一次编译批量输入多个文档，每一轮 extraction 也只能读取一个 `DocTree`，并只生成一个对应的 `DocumentOutline`。
+extraction 过程中不得混入同批其他文档的正文内容、候选单元或抽取结果。
+多文档之间的共性收敛、对齐与聚合，只能在后续 `Align and Merge` 阶段进行。
+ 
+### 6.7 阶段提取
  
 从 `heading` 路径和段落组织中识别大阶段。
  
@@ -282,7 +305,7 @@ goal = 确认当前版本与目标版本是否兼容
 - “实施步骤” → `execution`
 - “回滚方案” → `rollback`
  
-### 6.7 步骤提取
+### 6.8 步骤提取
  
 在每个阶段内部，从 `paragraph` / `list_item` / `code_block` 周边语境中抽核心动作。
  
@@ -292,7 +315,7 @@ goal = 确认当前版本与目标版本是否兼容
 - 是否是该阶段中的必要内容。
 - 是否可归一为稳定步骤名。
  
-### 6.8 知识需求提取
+### 6.9 知识需求提取
  
 对每个步骤，继续问一个问题：
  
@@ -330,13 +353,15 @@ required_facts:
 提取结果：
  
 ```yaml
+doc_id: 6b0d8470-8f8c-4f4b-8df8-a7e83c71d8f6
+
 stages:
   - stage_id: ST-001
     stage_name: precheck
     summary: 升级前检查
     trace_refs:
-      - DOC-001#N1
- 
+      - 550e8400-e29b-41d4-a716-446655440001
+
 steps:
   - stage_id: ST-001
     goal: 确认当前版本与目标版本是否兼容
@@ -346,8 +371,8 @@ steps:
       - name: target_version
         source: input
     trace_refs:
-      - DOC-001#N2
- 
+      - 550e8400-e29b-41d4-a716-446655440002
+
   - stage_id: ST-001
     goal: 检查集群关键节点状态
     info:
@@ -356,8 +381,8 @@ steps:
       - name: node_roles
         source: input
     trace_refs:
-      - DOC-001#N3
- 
+      - 550e8400-e29b-41d4-a716-446655440003
+
 knowledge_needs:
   - need_id: KN-001
     step_goal: 确认当前版本与目标版本是否兼容
@@ -367,17 +392,17 @@ knowledge_needs:
       - current_version
       - target_version
     trace_refs:
-      - DOC-001#N2
- 
+      - 550e8400-e29b-41d4-a716-446655440002
+
   - need_id: KN-002
     step_goal: 检查集群关键节点状态
-    intent: cluster_health_requirement
-    subject: cluster_node_status
+    intent: node_health_validation
+    subject: cluster_critical_nodes
     required_facts:
       - deployment_mode
       - node_roles
     trace_refs:
-      - DOC-001#N3
+      - 550e8400-e29b-41d4-a716-446655440003
 ```
  
 ## 8. 职责边界

@@ -25,14 +25,14 @@ class CLIIntegrationTestCase(unittest.TestCase):
         with patch("mousika.cli.run_generate", return_value=0) as run_generate:
             with redirect_stdout(stdout):
                 exit_code = cli.main(
-                    ["generate", "hello", "--system-prompt", "be terse", "--timeout", "5"]
+                    ["generate", "hello", "--instructions", "be terse", "--timeout", "5"]
                 )
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue(), "")
         run_generate.assert_called_once_with(
             "hello",
-            system_prompt="be terse",
+            instructions="be terse",
             timeout=5.0,
         )
 
@@ -41,7 +41,7 @@ class CLIIntegrationTestCase(unittest.TestCase):
 
         with patch("mousika.cli._run_generate_in_subprocess", return_value=("ok", "hello")):
             with redirect_stdout(stdout):
-                exit_code = cli.run_generate("hello", system_prompt="be terse", timeout=5.0)
+                exit_code = cli.run_generate("hello", instructions="be terse", timeout=5.0)
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(stdout.getvalue().strip(), "hello")

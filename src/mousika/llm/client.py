@@ -12,8 +12,7 @@ class LLMClient:
         cwd: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
-        system_prompt: str | None = None,
-        developer_prompt: str | None = None,
+        instructions: str | None = None,
         model_provider: str | None = None,
         sandbox: str | None = None,
         tools: list[Any] | None = None,
@@ -32,8 +31,7 @@ class LLMClient:
         self.model = model
         self.cwd = cwd
         self.reasoning_effort = reasoning_effort
-        self.system_prompt = system_prompt
-        self.developer_prompt = developer_prompt
+        self.instructions = instructions
         self.model_provider = model_provider
         self.sandbox = sandbox
         self.tools = list(tools or [])
@@ -69,20 +67,17 @@ class LLMClient:
         self,
         prompt: str,
         *,
-        output_schema: Any | None = None,
-        summary: str | None = None,
-        run_options: dict[str, Any] | None = None,
+        instructions: str | None = None,
     ) -> LLMGenerationResult:
         request = LLMGenerateRequest(
             prompt=prompt,
+            instructions=instructions if instructions is not None else self.instructions,
             model=self.model,
             reasoning_effort=self.reasoning_effort,
-            system_prompt=self.system_prompt,
-            developer_prompt=self.developer_prompt,
             tools=list(self.tools),
             skills=list(self.skills),
-            output_schema=output_schema if output_schema is not None else self.output_schema,
-            summary=summary if summary is not None else self.summary,
+            output_schema=self.output_schema,
+            summary=self.summary,
             cwd=self.cwd,
             extra_options=_merge_dicts(
                 self.session_options,
@@ -94,7 +89,39 @@ class LLMClient:
                         sandbox_policy=self.sandbox_policy,
                         service_tier=self.service_tier,
                         config=self.session_config or None,
-                        **(run_options or {}),
+                    ),
+                ),
+            ) or {},
+        )
+        return self._provider.generate(request)
+
+    def generate_structured(
+        self,
+        prompt: str,
+        *,
+        output_schema: Any,
+        instructions: str | None = None,
+    ) -> LLMGenerationResult:
+        request = LLMGenerateRequest(
+            prompt=prompt,
+            instructions=instructions if instructions is not None else self.instructions,
+            model=self.model,
+            reasoning_effort=self.reasoning_effort,
+            tools=list(self.tools),
+            skills=list(self.skills),
+            output_schema=output_schema,
+            summary=self.summary,
+            cwd=self.cwd,
+            extra_options=_merge_dicts(
+                self.session_options,
+                _merge_dicts(
+                    self.run_options,
+                    _drop_none(
+                        model_provider=self.model_provider,
+                        sandbox=self.sandbox,
+                        sandbox_policy=self.sandbox_policy,
+                        service_tier=self.service_tier,
+                        config=self.session_config or None,
                     ),
                 ),
             ) or {},

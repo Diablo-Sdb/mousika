@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import builtins
 import os
 import json
 import sys
@@ -66,7 +67,6 @@ class LLMClientTestCase(unittest.TestCase):
             model="gpt-5.4",
             reasoning_effort="high",
             session_config={"model_reasoning_effort": "high"},
-            summary="auto",
         )
 
         result = client.generate("write hello world")
@@ -80,15 +80,14 @@ class LLMClientTestCase(unittest.TestCase):
         self.assertEqual(provider.last_request.prompt, "write hello world")
         self.assertEqual(provider.last_request.model, "gpt-5.4")
         self.assertEqual(provider.last_request.reasoning_effort, "high")
-        self.assertEqual(provider.last_request.summary, "auto")
         self.assertEqual(provider.last_request.extra_options["config"], {"model_reasoning_effort": "high"})
 
-    def test_generate_preserves_system_prompt_tools_and_skills(self) -> None:
+    def test_generate_preserves_instructions_tools_and_skills(self) -> None:
         provider = FakeProvider()
         client = LLMClient(
             provider=provider,
             model="gpt-5.4",
-            system_prompt="custom system",
+            instructions="custom instructions",
             tools=[{"type": "function", "name": "lookup"}],
             skills=["python", "shell"],
         )
@@ -96,7 +95,7 @@ class LLMClientTestCase(unittest.TestCase):
         client.generate("solve task")
 
         assert provider.last_request is not None
-        self.assertEqual(provider.last_request.system_prompt, "custom system")
+        self.assertEqual(provider.last_request.instructions, "custom instructions")
         self.assertEqual(provider.last_request.tools, [{"type": "function", "name": "lookup"}])
         self.assertEqual(provider.last_request.skills, ["python", "shell"])
 
@@ -119,22 +118,25 @@ class LLMClientTestCase(unittest.TestCase):
         self.assertEqual(provider.last_request.extra_options["approval_policy"], "on-request")
         self.assertEqual(provider.last_request.extra_options["config"], {"model_reasoning_effort": "medium"})
 
-    def test_generate_allows_small_per_call_overrides(self) -> None:
+    def test_generate_structured_allows_per_call_schema_and_instructions(self) -> None:
         provider = FakeProvider(LLMGenerationResult(session_id="session_456", text="ok"))
         client = LLMClient(
             provider=provider,
             model="gpt-5.4",
-            output_schema={"type": "object"},
-            summary="brief",
+            instructions="default instructions",
         )
 
-        result = client.generate("continue", summary="verbose")
+        result = client.generate_structured(
+            "continue",
+            instructions="structured instructions",
+            output_schema={"type": "object"},
+        )
 
         self.assertEqual(result.session_id, "session_456")
         self.assertEqual(result.text, "ok")
         assert provider.last_request is not None
         self.assertEqual(provider.last_request.output_schema, {"type": "object"})
-        self.assertEqual(provider.last_request.summary, "verbose")
+        self.assertEqual(provider.last_request.instructions, "structured instructions")
 
     def test_from_env_reads_codex_related_environment(self) -> None:
         provider = FakeProvider(LLMGenerationResult(text="ok"))
@@ -194,7 +196,7 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
                 prompt="say hello",
                 model="gpt-5.4",
                 reasoning_effort="medium",
-                system_prompt="you are helpful",
+                instructions="you are helpful",
                 tools=[{"type": "function", "name": "lookup"}],
             )
         )
@@ -215,7 +217,7 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
         self.assertEqual(payload["reasoning"], {"effort": "medium"})
         self.assertEqual(payload["tool_choice"], "auto")
 
-    def test_generate_maps_developer_prompt_output_schema_and_tool_calls(self) -> None:
+    def test_generate_maps_instructions_output_schema_and_tool_calls(self) -> None:
         captured_payload: dict[str, object] = {}
 
         def fake_urlopen(req: object, timeout: float):
@@ -247,10 +249,10 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
         result = provider.generate(
             LLMGenerateRequest(
                 prompt="find weather",
-                developer_prompt="prefer tools",
+                instructions="prefer tools",
                 output_schema={"type": "object", "properties": {"answer": {"type": "string"}}},
                 tools=[{"type": "function", "name": "lookup"}],
-                extra_options={"output_schema_name": "answer_payload", "conversation": "none"},
+                extra_options={"output_schema_name": "answer_payload"},
             )
         )
 
@@ -268,24 +270,22 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
                 }
             ],
         )
-        self.assertEqual(captured_payload["metadata"], {"developer_prompt": "prefer tools"})
-        self.assertEqual(captured_payload["conversation"], "none")
+        self.assertEqual(captured_payload["instructions"], "prefer tools")
         self.assertEqual(captured_payload["text"]["format"]["name"], "answer_payload")
 
-    def test_build_payload_includes_output_schema_and_developer_prompt(self) -> None:
+    def test_build_payload_includes_output_schema_and_instructions(self) -> None:
         provider = OpenAICodexProvider(settings=OpenAICodexSettings(model="gpt-5.4"), token_getter=lambda: None, urlopen=lambda req, timeout: None)
 
         payload = provider._build_payload(
             LLMGenerateRequest(
                 prompt="hello",
-                developer_prompt="be strict",
+                instructions="be strict",
                 output_schema={"type": "object"},
-                extra_options={"output_schema_name": "structured", "conversation": "none"},
+                extra_options={"output_schema_name": "structured"},
             )
         )
 
-        self.assertEqual(payload["metadata"], {"developer_prompt": "be strict"})
-        self.assertEqual(payload["conversation"], "none")
+        self.assertEqual(payload["instructions"], "be strict")
         self.assertEqual(payload["text"]["format"]["type"], "json_schema")
         self.assertEqual(payload["text"]["format"]["name"], "structured")
         self.assertEqual(payload["text"]["format"]["schema"], {"type": "object"})
@@ -465,14 +465,16 @@ class OpenAICodexAuthLayerTestCase(unittest.TestCase):
         self.assertEqual(token.account_id, "acct-1")
 
     def test_get_openai_codex_token_raises_auth_error_when_dependency_missing(self) -> None:
-        with patch.dict(sys.modules, {}, clear=False):
-            original = sys.modules.pop("oauth_cli_kit", None)
-            try:
-                with self.assertRaises(OpenAICodexAuthError):
-                    get_openai_codex_token()
-            finally:
-                if original is not None:
-                    sys.modules["oauth_cli_kit"] = original
+        real_import = builtins.__import__
+
+        def fake_import(name: str, globals=None, locals=None, fromlist=(), level: int = 0):
+            if name == "oauth_cli_kit":
+                raise ImportError("mocked missing dependency")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with patch("builtins.__import__", side_effect=fake_import):
+            with self.assertRaises(OpenAICodexAuthError):
+                get_openai_codex_token()
 
     def test_login_openai_codex_calls_interactive_login_when_needed(self) -> None:
         fake_module = types.ModuleType("oauth_cli_kit")

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from itertools import count
 from typing import Any
+from uuid import uuid4
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -42,6 +42,9 @@ class DocNode:
 @dataclass(slots=True)
 class DocTree:
     doc_id: str
+    doc_name: str
+    doc_path: str | None
+    summary: str | None
     root: DocNode
 
 
@@ -52,8 +55,8 @@ def parse_markdown_tokens(markdown: str) -> list[Token]:
     return _markdown_parser.parse(markdown)
 
 
-def _new_node_id(counter: count) -> str:
-    return f"N{next(counter)}"
+def _new_node_id() -> str:
+    return str(uuid4())
 
 
 def _extract_inline_text(token: Token) -> str:
@@ -70,7 +73,7 @@ def _extract_inline_text(token: Token) -> str:
     return "".join(parts).strip()
 
 
-def _build_inline_container_node(token: Token, counter: count, node_type: NodeType) -> DocNode:
+def _build_inline_container_node(parent: DocNode, token: Token, node_type: NodeType) -> DocNode:
     level = None
     if node_type is NodeType.HEADING and token.tag.startswith("h"):
         try:
@@ -79,7 +82,7 @@ def _build_inline_container_node(token: Token, counter: count, node_type: NodeTy
             level = None
 
     return DocNode(
-        node_id=_new_node_id(counter),
+        node_id=_new_node_id(),
         node_type=node_type,
         content_type=ContentType.TEXT,
         content=_extract_inline_text(token),
@@ -87,13 +90,13 @@ def _build_inline_container_node(token: Token, counter: count, node_type: NodeTy
     )
 
 
-def _build_code_block_node(token: Token, counter: count) -> DocNode:
+def _build_code_block_node(parent: DocNode, token: Token) -> DocNode:
     attrs: dict[str, Any] = {}
     if token.info:
         attrs["lang"] = token.info.strip().split()[0]
 
     return DocNode(
-        node_id=_new_node_id(counter),
+        node_id=_new_node_id(),
         node_type=NodeType.CODE_BLOCK,
         content_type=ContentType.CODE,
         content=token.content,
@@ -101,10 +104,10 @@ def _build_code_block_node(token: Token, counter: count) -> DocNode:
     )
 
 
-def _container_node_for_token(token: Token, counter: count) -> DocNode:
+def _container_node_for_token(parent: DocNode, token: Token) -> DocNode:
     if token.type == "bullet_list_open":
         return DocNode(
-            node_id=_new_node_id(counter),
+            node_id=_new_node_id(),
             node_type=NodeType.BULLET_LIST,
             attrs={"ordered": False},
         )
@@ -114,19 +117,19 @@ def _container_node_for_token(token: Token, counter: count) -> DocNode:
         if token.attrs and "start" in token.attrs:
             attrs["start"] = token.attrs["start"]
         return DocNode(
-            node_id=_new_node_id(counter),
+            node_id=_new_node_id(),
             node_type=NodeType.ORDERED_LIST,
             attrs=attrs,
         )
 
     if token.type == "list_item_open":
         return DocNode(
-            node_id=_new_node_id(counter),
+            node_id=_new_node_id(),
             node_type=NodeType.LIST_ITEM,
         )
 
     return DocNode(
-        node_id=_new_node_id(counter),
+        node_id=_new_node_id(),
         node_type=NodeType.QUOTE,
     )
 
@@ -148,7 +151,7 @@ def _extract_table_cell_text(tokens: list[Token], start_index: int) -> tuple[str
     return " ".join(parts).strip(), index
 
 
-def _build_table_node(tokens: list[Token], start_index: int, counter: count) -> tuple[DocNode, int]:
+def _build_table_node(parent: DocNode, tokens: list[Token], start_index: int) -> tuple[DocNode, int]:
     headers: list[str] = []
     rows: list[list[str]] = []
     aligns: list[str | None] = []
@@ -209,7 +212,7 @@ def _build_table_node(tokens: list[Token], start_index: int, counter: count) -> 
         index += 1
 
     table_node = DocNode(
-        node_id=_new_node_id(counter),
+        node_id=_new_node_id(),
         node_type=NodeType.TABLE,
         content_type=ContentType.SHEET,
         attrs={
@@ -221,13 +224,19 @@ def _build_table_node(tokens: list[Token], start_index: int, counter: count) -> 
     return table_node, index
 
 
-def build_doc_tree(*, doc_id: str, markdown: str) -> DocTree:
+def build_doc_tree(
+    *,
+    doc_id: str,
+    doc_name: str,
+    markdown: str,
+    doc_path: str | None = None,
+    summary: str | None = None,
+) -> DocTree:
     root = DocNode(
-        node_id="N0",
+        node_id=_new_node_id(),
         node_type=NodeType.DOCUMENT,
         content_type=ContentType.CONTAINER,
     )
-    node_counter = count(1)
     tokens = parse_markdown_tokens(markdown)
     stack: list[DocNode] = [root]
 
@@ -238,16 +247,16 @@ def build_doc_tree(*, doc_id: str, markdown: str) -> DocTree:
             if token.type == "inline":
                 parent = stack[-1]
                 if parent.node_type is NodeType.DOCUMENT:
-                    paragraph_node = _build_inline_container_node(token, node_counter, NodeType.PARAGRAPH)
+                    paragraph_node = _build_inline_container_node(parent, token, NodeType.PARAGRAPH)
                     parent.children.append(paragraph_node)
                 elif parent.node_type is NodeType.QUOTE:
-                    paragraph_node = _build_inline_container_node(token, node_counter, NodeType.PARAGRAPH)
+                    paragraph_node = _build_inline_container_node(parent, token, NodeType.PARAGRAPH)
                     parent.children.append(paragraph_node)
                 elif parent.node_type is NodeType.LIST_ITEM:
-                    paragraph_node = _build_inline_container_node(token, node_counter, NodeType.PARAGRAPH)
+                    paragraph_node = _build_inline_container_node(parent, token, NodeType.PARAGRAPH)
                     parent.children.append(paragraph_node)
                 elif parent.node_type in {NodeType.BULLET_LIST, NodeType.ORDERED_LIST}:
-                    paragraph_node = _build_inline_container_node(token, node_counter, NodeType.PARAGRAPH)
+                    paragraph_node = _build_inline_container_node(parent, token, NodeType.PARAGRAPH)
                     parent.children.append(paragraph_node)
                 elif parent.node_type in {NodeType.PARAGRAPH, NodeType.HEADING}:
                     parent.content = _extract_inline_text(token)
@@ -255,24 +264,26 @@ def build_doc_tree(*, doc_id: str, markdown: str) -> DocTree:
                 continue
 
             if token.type == "heading_open":
+                parent = stack[-1]
                 heading_node = DocNode(
-                    node_id=_new_node_id(node_counter),
+                    node_id=_new_node_id(),
                     node_type=NodeType.HEADING,
                     content_type=ContentType.TEXT,
                     level=int(token.tag[1:]) if token.tag.startswith("h") else None,
                 )
-                stack[-1].children.append(heading_node)
+                parent.children.append(heading_node)
                 stack.append(heading_node)
                 index += 1
                 continue
 
             if token.type == "paragraph_open":
+                parent = stack[-1]
                 paragraph_node = DocNode(
-                    node_id=_new_node_id(node_counter),
+                    node_id=_new_node_id(),
                     node_type=NodeType.PARAGRAPH,
                     content_type=ContentType.TEXT,
                 )
-                stack[-1].children.append(paragraph_node)
+                parent.children.append(paragraph_node)
                 stack.append(paragraph_node)
                 index += 1
                 continue
@@ -284,7 +295,8 @@ def build_doc_tree(*, doc_id: str, markdown: str) -> DocTree:
                 continue
 
         if token.type in {"bullet_list_open", "ordered_list_open", "list_item_open", "blockquote_open"}:
-            container_node = _container_node_for_token(token, node_counter)
+            parent = stack[-1]
+            container_node = _container_node_for_token(parent, token)
             stack[-1].children.append(container_node)
             stack.append(container_node)
             index += 1
@@ -297,16 +309,24 @@ def build_doc_tree(*, doc_id: str, markdown: str) -> DocTree:
             continue
 
         if token.type == "table_open":
-            table_node, table_close_index = _build_table_node(tokens, start_index=index, counter=node_counter)
+            parent = stack[-1]
+            table_node, table_close_index = _build_table_node(parent, tokens, start_index=index)
             stack[-1].children.append(table_node)
             index = table_close_index + 1
             continue
 
         if token.type in {"fence", "code_block"}:
-            stack[-1].children.append(_build_code_block_node(token, node_counter))
+            parent = stack[-1]
+            stack[-1].children.append(_build_code_block_node(parent, token))
             index += 1
             continue
 
         index += 1
 
-    return DocTree(doc_id=doc_id, root=root)
+    return DocTree(
+        doc_id=doc_id,
+        doc_name=doc_name,
+        doc_path=doc_path,
+        summary=summary,
+        root=root,
+    )

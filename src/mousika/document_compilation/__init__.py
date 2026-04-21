@@ -1,9 +1,47 @@
 from .doc_tree import ContentType, DocNode, DocTree, NodeType, build_doc_tree
+from .outline import (
+    DocumentOutline,
+    ExtractionArtifacts,
+    KnowledgeNeedUnit,
+    LLMOutlineNormalizer,
+    OutlineNormalizer,
+    ScenarioContext,
+    StageCandidate,
+    StageUnit,
+    Step,
+    StepCandidate,
+    StepInfo,
+    build_document_outline,
+    build_document_outlines,
+    extract_outline_artifacts,
+)
+from .outline_prompts import (
+    OutlineExtractionPromptBuilder,
+    OUTLINE_INFO_SOURCES,
+    build_outline_extraction_prompt_builder,
+)
 
 __all__ = [
     "ContentType",
+    "OutlineExtractionPromptBuilder",
+    "DocumentOutline",
     "DocNode",
     "DocTree",
+    "ExtractionArtifacts",
+    "KnowledgeNeedUnit",
+    "LLMOutlineNormalizer",
     "NodeType",
+    "OutlineNormalizer",
+    "ScenarioContext",
+    "StageCandidate",
+    "StageUnit",
+    "Step",
+    "StepCandidate",
+    "StepInfo",
+    "OUTLINE_INFO_SOURCES",
     "build_doc_tree",
+    "build_outline_extraction_prompt_builder",
+    "build_document_outline",
+    "build_document_outlines",
+    "extract_outline_artifacts",
 ]

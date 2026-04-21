@@ -28,10 +28,9 @@ class LLMGenerationResult:
 @dataclass(slots=True)
 class LLMGenerateRequest:
     prompt: str
+    instructions: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
-    system_prompt: str | None = None
-    developer_prompt: str | None = None
     tools: list[Any] = field(default_factory=list)
     skills: list[Any] = field(default_factory=list)
     output_schema: Any | None = None

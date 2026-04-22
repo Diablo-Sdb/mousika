@@ -7,6 +7,8 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib import request as urllib_request
 
+from mousika.config import ProviderConfig
+
 from .auth import OpenAICodexAuthError, get_openai_codex_token, login_openai_codex
 from .base import LLMGenerateRequest, LLMGenerationResult
 from .converters import build_codex_payload
@@ -18,7 +20,7 @@ class OpenAICodexSettings:
     model: str | None = None
     base_url: str = "https://chatgpt.com/backend-api/codex/responses"
     timeout_seconds: float = 60.0
-    stream: bool = False
+    stream: bool = True
     include_reasoning: bool = True
     verbosity: str = "medium"
 
@@ -36,14 +38,27 @@ class OpenAICodexProvider:
         self._urlopen = urlopen or urllib_request.urlopen
 
     @classmethod
-    def from_env(cls, *, token_getter: Any | None = None, urlopen: Any | None = None) -> OpenAICodexProvider:
-        model = os.getenv("OPENAI_CODEX_DEFAULT_MODEL")
-        base_url = os.getenv("OPENAI_CODEX_BASE_URL", "https://chatgpt.com/backend-api/codex/responses")
-        timeout_raw = os.getenv("OPENAI_CODEX_TIMEOUT_SECONDS")
+    def from_env(
+        cls,
+        *,
+        provider_config: ProviderConfig | None = None,
+        token_getter: Any | None = None,
+        urlopen: Any | None = None,
+    ) -> OpenAICodexProvider:
+        provider_config = provider_config or ProviderConfig()
+        model = os.getenv("OPENAI_CODEX_DEFAULT_MODEL", provider_config.model or "")
+        base_url = os.getenv(
+            "OPENAI_CODEX_BASE_URL",
+            provider_config.base_url or "https://chatgpt.com/backend-api/codex/responses",
+        )
+        timeout_raw = os.getenv(
+            "OPENAI_CODEX_TIMEOUT_SECONDS",
+            str(provider_config.timeout_seconds) if provider_config.timeout_seconds is not None else "",
+        )
         timeout_seconds = float(timeout_raw) if timeout_raw else 60.0
         return cls(
             settings=OpenAICodexSettings(
-                model=model,
+                model=model or None,
                 base_url=base_url,
                 timeout_seconds=timeout_seconds,
             ),
@@ -59,10 +74,20 @@ class OpenAICodexProvider:
 
     def generate(self, request: LLMGenerateRequest) -> LLMGenerationResult:
         try:
+            configured_model = request.model or self.settings.model
+            if not configured_model:
+                return LLMGenerationResult(
+                    finish_reason="error",
+                    error_kind="config",
+                    error_message=(
+                        "No model configured. Set provider.model in mousika.toml "
+                        "or OPENAI_CODEX_DEFAULT_MODEL."
+                    ),
+                )
             token = self._token_getter()
             payload, unsupported_fields = build_codex_payload(
                 request,
-                default_model=self.settings.model,
+                default_model=configured_model,
                 stream=self.settings.stream,
                 include_reasoning=self.settings.include_reasoning,
                 verbosity=self.settings.verbosity,
@@ -77,7 +102,7 @@ class OpenAICodexProvider:
                 content_type = response.headers.get("Content-Type", "")
                 raw_text = response.read().decode("utf-8")
             raw_result: Any
-            if "text/event-stream" in content_type.lower():
+            if _is_sse_response(content_type, raw_text):
                 raw_result = parse_sse(raw_text)
             else:
                 raw_result = json.loads(raw_text)
@@ -122,6 +147,7 @@ class OpenAICodexProvider:
             "Authorization": f"Bearer {getattr(token, 'access', '')}",
             "Content-Type": "application/json",
             "OpenAI-Beta": "responses=experimental",
+            "Accept": "text/event-stream" if self.settings.stream else "application/json",
         }
         account_id = getattr(token, "account_id", None)
         if account_id:
@@ -236,6 +262,13 @@ def _read_http_error_body(exc: HTTPError) -> str:
         return exc.read().decode("utf-8", "ignore")
     except Exception:
         return ""
+
+
+def _is_sse_response(content_type: str, raw_text: str) -> bool:
+    if "text/event-stream" in content_type.lower():
+        return True
+    stripped = raw_text.lstrip()
+    return stripped.startswith("data:") or stripped.startswith("event:")
 
 
 def _extract_error_type_and_code(raw_text: str) -> tuple[str | None, str | None]:

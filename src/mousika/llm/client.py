@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from mousika.config import ProviderConfig
+
 from .providers import LLMGenerateRequest, LLMGenerationResult, LLMProvider, OpenAICodexProvider
 
 class LLMClient:
@@ -52,11 +54,26 @@ class LLMClient:
 
     @classmethod
     def from_env(cls, *, provider: LLMProvider | None = None) -> LLMClient:
+        return cls.from_provider_config(provider=provider, provider_config=ProviderConfig())
+
+    @classmethod
+    def from_provider_config(
+        cls,
+        *,
+        provider_config: ProviderConfig | None = None,
+        provider: LLMProvider | None = None,
+    ) -> LLMClient:
+        provider_config = provider_config or ProviderConfig()
+        cwd = os.getenv("OPENAI_CODEX_CWD", provider_config.cwd or "") or None
+        model = os.getenv("OPENAI_CODEX_DEFAULT_MODEL", provider_config.model or "") or None
+        reasoning_effort = (
+            os.getenv("OPENAI_CODEX_REASONING_EFFORT", provider_config.reasoning_effort or "") or None
+        )
         return cls(
-            cwd=os.getenv("OPENAI_CODEX_CWD"),
-            model=os.getenv("OPENAI_CODEX_DEFAULT_MODEL"),
-            reasoning_effort=os.getenv("OPENAI_CODEX_REASONING_EFFORT"),
-            provider=provider,
+            cwd=cwd,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            provider=provider or OpenAICodexProvider.from_env(provider_config=provider_config),
         )
 
     def close(self) -> None:

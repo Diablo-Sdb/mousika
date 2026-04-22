@@ -9,16 +9,9 @@ from .models import CodexProviderResponse, CodexToolCall
 def parse_codex_response(raw_result: Any, *, output_schema: Any | None = None) -> CodexProviderResponse:
     if not isinstance(raw_result, dict):
         return CodexProviderResponse(raw_response=raw_result)
-    text = raw_result.get("output_text")
-    if not text:
-        parts: list[str] = []
-        for item in raw_result.get("output", []) or []:
-            if item.get("type") == "message":
-                for content in item.get("content", []) or []:
-                    if content.get("type") == "output_text" and content.get("text"):
-                        parts.append(str(content["text"]))
-        text = "".join(parts) or None
     output_items = list(raw_result.get("output", []) or [])
+    text = _extract_response_text(raw_result, output_items=output_items)
+    parsed_candidate = _extract_structured_output_candidate(raw_result, output_items=output_items)
     tool_calls = extract_tool_calls(output_items)
     usage_raw = raw_result.get("usage") or {}
     usage = {
@@ -26,7 +19,11 @@ def parse_codex_response(raw_result: Any, *, output_schema: Any | None = None) -
         "output_tokens": int(usage_raw.get("output_tokens", 0) or 0),
         "total_tokens": int(usage_raw.get("total_tokens", 0) or 0),
     }
-    structured_output, structured_output_error = parse_structured_output(text, output_schema=output_schema)
+    structured_output, structured_output_error = parse_structured_output(
+        text,
+        output_schema=output_schema,
+        parsed_candidate=parsed_candidate,
+    )
     return CodexProviderResponse(
         text=text,
         finish_reason=normalize_finish_reason(raw_result, tool_calls),
@@ -42,18 +39,17 @@ def parse_sse(raw_text: str) -> dict[str, Any]:
     output_text_parts: list[str] = []
     output_items: list[dict[str, Any]] = []
     status = "completed"
-    for block in raw_text.split("\n\n"):
-        lines = [line[5:].strip() for line in block.splitlines() if line.startswith("data:")]
-        if not lines:
-            continue
-        data = "\n".join(lines).strip()
-        if not data or data == "[DONE]":
-            continue
-        event = json.loads(data)
+    output_text_done: str | None = None
+    output_parsed: Any = None
+    for event in _iter_sse_events(raw_text):
         event_type = event.get("type")
         if event_type == "response.output_text.delta":
             delta = event.get("delta") or ""
             output_text_parts.append(str(delta))
+        elif event_type == "response.output_text.done":
+            text = event.get("text")
+            if text:
+                output_text_done = str(text)
         elif event_type == "response.output_item.done":
             item = event.get("item") or {}
             if isinstance(item, dict):
@@ -63,18 +59,60 @@ def parse_sse(raw_text: str) -> dict[str, Any]:
             status = str(response.get("status") or status)
             if not output_items:
                 output_items = list(response.get("output", []) or [])
+            output_parsed = response.get("output_parsed")
             return {
                 "status": status,
-                "output_text": "".join(output_text_parts) or response.get("output_text"),
+                "output_text": "".join(output_text_parts) or output_text_done or response.get("output_text"),
                 "output": output_items,
+                "output_parsed": output_parsed,
                 "usage": response.get("usage") or {},
             }
     return {
         "status": status,
-        "output_text": "".join(output_text_parts) or None,
+        "output_text": "".join(output_text_parts) or output_text_done or None,
         "output": output_items,
+        "output_parsed": output_parsed,
         "usage": {},
     }
+
+
+def _iter_sse_events(raw_text: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    data_lines: list[str] = []
+    saw_sse_prefix = False
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if data_lines:
+                event = _parse_sse_data_block(data_lines)
+                if event is not None:
+                    events.append(event)
+                data_lines = []
+            continue
+        if line.startswith("event:"):
+            saw_sse_prefix = True
+            continue
+        if line.startswith("data:"):
+            saw_sse_prefix = True
+            data_lines.append(line[5:].strip())
+            continue
+
+    if data_lines:
+        event = _parse_sse_data_block(data_lines)
+        if event is not None:
+            events.append(event)
+
+    if not saw_sse_prefix:
+        return []
+    return events
+
+
+def _parse_sse_data_block(data_lines: list[str]) -> dict[str, Any] | None:
+    data = "\n".join(data_lines).strip()
+    if not data or data == "[DONE]":
+        return None
+    return json.loads(data)
 
 
 def extract_tool_calls(output_items: list[dict[str, Any]]) -> list[CodexToolCall]:
@@ -119,9 +157,18 @@ def normalize_finish_reason(raw_result: dict[str, Any], tool_calls: list[CodexTo
     return status
 
 
-def parse_structured_output(text: str | None, *, output_schema: Any | None) -> tuple[Any | None, str | None]:
+def parse_structured_output(
+    text: str | None,
+    *,
+    output_schema: Any | None,
+    parsed_candidate: Any | None = None,
+) -> tuple[Any | None, str | None]:
     if output_schema is None:
         return None, None
+    if parsed_candidate is not None:
+        if _matches_top_level_schema(parsed_candidate, output_schema):
+            return parsed_candidate, None
+        return None, "Structured output requested but response did not match the expected top-level schema type."
     if not text:
         return None, "Structured output requested but model returned empty text."
     try:
@@ -150,3 +197,33 @@ def _matches_top_level_schema(value: Any, schema: Any) -> bool:
     if expected_type == "boolean":
         return isinstance(value, bool)
     return True
+
+
+def _extract_response_text(raw_result: dict[str, Any], *, output_items: list[dict[str, Any]]) -> str | None:
+    text = raw_result.get("output_text")
+    if text:
+        return str(text)
+    parts: list[str] = []
+    for item in output_items:
+        if item.get("type") != "message":
+            continue
+        for content in item.get("content", []) or []:
+            if content.get("type") == "output_text" and content.get("text"):
+                parts.append(str(content["text"]))
+    return "".join(parts) or None
+
+
+def _extract_structured_output_candidate(raw_result: dict[str, Any], *, output_items: list[dict[str, Any]]) -> Any | None:
+    if "output_parsed" in raw_result:
+        return raw_result.get("output_parsed")
+    for item in output_items:
+        if "parsed" in item:
+            return item.get("parsed")
+        if "json" in item:
+            return item.get("json")
+        for content in item.get("content", []) or []:
+            if "parsed" in content:
+                return content.get("parsed")
+            if "json" in content:
+                return content.get("json")
+    return None

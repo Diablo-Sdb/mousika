@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from time import perf_counter
+from typing import Any, Callable, Protocol
 
 from mousika.llm import LLMClient
 
+from .doc_tree import DocNode, DocTree, NodeType
 from .outline_prompts import (
     OutlineExtractionPromptBuilder,
     build_outline_extraction_prompt_builder,
 )
-from .doc_tree import DocNode, DocTree, NodeType
+
+_MAX_STAGE_EXTRACTION_ATTEMPTS = 3
 
 
 @dataclass(slots=True)
@@ -20,43 +23,65 @@ class ScenarioContext:
 
 
 @dataclass(slots=True)
-class StageUnit:
-    stage_id: str
-    stage_name: str
-    summary: str
-    trace_refs: list[str] = field(default_factory=list)
-
-
-@dataclass(slots=True)
 class StepInfo:
     name: str
     source: str
 
 
 @dataclass(slots=True)
-class Step:
-    stage_id: str
-    goal: str
-    info: list[StepInfo] = field(default_factory=list)
+class Context:
+    context_type: str
+    content: str
+    item_refs: list[str] = field(default_factory=list)
     trace_refs: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
-class KnowledgeNeedUnit:
+class Item:
+    item_id: str
+    block_type: str
+    content: str
+    attrs: dict[str, Any] = field(default_factory=dict)
+    trace_refs: list[str] = field(default_factory=list)
+    content_role: str = "other"
+
+
+@dataclass(slots=True)
+class Step:
+    step_id: str
+    goal: str
+    info: list[StepInfo] = field(default_factory=list)
+    item_refs: list[str] = field(default_factory=list)
+    trace_refs: list[str] = field(default_factory=list)
+    contexts: list[Context] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class KnowledgeNeed:
     need_id: str
-    step_goal: str
     intent: str
     subject: str
     required_facts: list[str] = field(default_factory=list)
+    step_refs: list[str] = field(default_factory=list)
     trace_refs: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class Stage:
+    stage_id: str
+    stage_name: str
+    summary: str
+    trace_refs: list[str] = field(default_factory=list)
+    items: list[Item] = field(default_factory=list)
+    contexts: list[Context] = field(default_factory=list)
+    steps: list[Step] = field(default_factory=list)
+    knowledge_needs: list[KnowledgeNeed] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class DocumentOutline:
     doc_id: str
-    stages: list[StageUnit] = field(default_factory=list)
-    steps: list[Step] = field(default_factory=list)
-    knowledge_needs: list[KnowledgeNeedUnit] = field(default_factory=list)
+    stages: list[Stage] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -67,26 +92,17 @@ class StageCandidate:
 
 
 @dataclass(slots=True)
-class StepCandidate:
-    stage_heading_text: str
-    source_node_id: str
-    source_text: str
-
-
-@dataclass(slots=True)
 class ExtractionArtifacts:
     stage_candidates: list[StageCandidate] = field(default_factory=list)
-    step_candidates: list[StepCandidate] = field(default_factory=list)
 
 
 class OutlineNormalizer(Protocol):
-    def normalize_stage_name(self, *, heading_text: str, doc_tree: DocTree) -> str: ...
-
-    def normalize_step_goal(self, *, step_text: str, stage_candidate: StageCandidate, doc_tree: DocTree) -> str: ...
-
-    def extract_step_info(self, *, step_text: str, stage_candidate: StageCandidate, doc_tree: DocTree) -> list[StepInfo]: ...
-
-    def infer_knowledge_need(self, *, step: Step, doc_tree: DocTree) -> KnowledgeNeedUnit | None: ...
+    def extract_stage(
+        self,
+        *,
+        stage: Stage,
+        doc_tree: DocTree,
+    ) -> dict[str, Any]: ...
 
 
 class LLMOutlineNormalizer:
@@ -95,107 +111,115 @@ class LLMOutlineNormalizer:
         *,
         client: LLMClient,
         prompt_builder: OutlineExtractionPromptBuilder | None = None,
+        debug_logger: Callable[[str], None] | None = None,
     ) -> None:
         self._client = client
         self._prompt_builder = prompt_builder or build_outline_extraction_prompt_builder()
+        self._debug_logger = debug_logger
 
-    def normalize_stage_name(self, *, heading_text: str, doc_tree: DocTree) -> str:
-        spec = self._prompt_builder.build_stage_name_prompt(
-            heading_text=heading_text,
+    def extract_stage(
+        self,
+        *,
+        stage: Stage,
+        doc_tree: DocTree,
+    ) -> dict[str, Any]:
+        if self._debug_logger is not None:
+            self._debug_logger(
+                f"stage={stage.stage_id} summary={stage.summary!r} items={len(stage.items)} prompt_build_start"
+            )
+        spec = self._prompt_builder.build_stage_outline_prompt(
+            stage_summary=stage.summary,
+            items=stage.items,
             doc_summary=doc_tree.summary,
         )
-        payload = self._generate_structured_output(spec)
-        stage_name = _normalize_stage_name_value(payload.get("stage_name"))
-        return stage_name or _fallback_stage_name(heading_text, 1)
+        if self._debug_logger is not None:
+            self._debug_logger(
+                f"stage={stage.stage_id} prompt_chars={len(spec.prompt)} instructions_chars={len(spec.instructions or '')} llm_request_start"
+            )
+        last_result: Any = None
+        last_payload: Any = None
+        last_validation_error: str | None = None
+        for attempt in range(1, _MAX_STAGE_EXTRACTION_ATTEMPTS + 1):
+            started_at = perf_counter()
+            result = self._client.generate_structured(
+                spec.prompt,
+                instructions=spec.instructions,
+                output_schema=spec.output_schema,
+            )
+            elapsed_ms = int((perf_counter() - started_at) * 1000)
+            if self._debug_logger is not None:
+                self._debug_logger(
+                    f"stage={stage.stage_id} llm_request_done attempt={attempt}/{_MAX_STAGE_EXTRACTION_ATTEMPTS} elapsed_ms={elapsed_ms} parse_error={result.structured_output_error or 'none'}"
+                )
+            payload = result.structured_output
+            validation_error = _validate_stage_payload(payload)
+            if validation_error is None and isinstance(payload, dict):
+                if self._debug_logger is not None:
+                    step_count = len(payload.get("steps", [])) if isinstance(payload.get("steps"), list) else -1
+                    need_count = (
+                        len(payload.get("knowledge_needs", []))
+                        if isinstance(payload.get("knowledge_needs"), list)
+                        else -1
+                    )
+                    self._debug_logger(
+                        f"stage={stage.stage_id} validation=ok steps={step_count} knowledge_needs={need_count}"
+                    )
+                return payload
+            last_result = result
+            last_payload = payload
+            last_validation_error = validation_error
+            if not _should_retry_stage_extraction(result, payload, validation_error):
+                break
+            if self._debug_logger is not None:
+                self._debug_logger(
+                    f"stage={stage.stage_id} retrying_empty_structured_output next_attempt={attempt + 1}"
+                )
 
-    def normalize_step_goal(self, *, step_text: str, stage_candidate: StageCandidate, doc_tree: DocTree) -> str:
-        payload = self._build_step_payload(step_text=step_text, stage_candidate=stage_candidate, doc_tree=doc_tree)
-        goal = payload.get("goal")
-        if isinstance(goal, str) and goal.strip():
-            return goal.strip()
-        return step_text
+        details: list[str] = [f"stage={stage.stage_id} ({stage.summary})"]
+        if last_result is not None and last_result.structured_output_error:
+            details.append(f"parse_error={last_result.structured_output_error}")
+        if last_validation_error is not None:
+            details.append(f"validation_error={last_validation_error}")
+        else:
+            details.append(f"validation_error=expected dict payload, got {type(last_payload).__name__}")
+        raise ValueError("LLM did not return valid structured stage outline output: " + "; ".join(details))
 
-    def extract_step_info(self, *, step_text: str, stage_candidate: StageCandidate, doc_tree: DocTree) -> list[StepInfo]:
-        payload = self._build_step_payload(step_text=step_text, stage_candidate=stage_candidate, doc_tree=doc_tree)
-        info_items = payload.get("info")
-        if not isinstance(info_items, list):
-            return []
-        normalized_items: list[StepInfo] = []
-        for item in info_items:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("name")
-            source = item.get("source")
-            if not isinstance(name, str) or not name.strip():
-                continue
-            if not isinstance(source, str) or not source.strip():
-                continue
-            normalized_items.append(StepInfo(name=name.strip(), source=source.strip()))
-        return normalized_items
 
-    def infer_knowledge_need(self, *, step: Step, doc_tree: DocTree) -> KnowledgeNeedUnit | None:
-        spec = self._prompt_builder.build_knowledge_need_prompt(
-            step_goal=step.goal,
-            doc_summary=doc_tree.summary,
-            step_info_names=[item.name for item in step.info],
+def build_document_outline(
+    doc_tree: DocTree,
+    *,
+    normalizer: OutlineNormalizer | None = None,
+    debug_logger: Callable[[str], None] | None = None,
+) -> DocumentOutline:
+    if normalizer is None:
+        raise ValueError("Outline extraction requires an LLM normalizer.")
+
+    stage_candidates = _extract_stage_candidates(doc_tree)
+    if debug_logger is not None:
+        debug_logger(
+            f"doc_id={doc_tree.doc_id} stage_candidates={len(stage_candidates)} root_children={len(doc_tree.root.children)}"
         )
-        payload = self._generate_structured_output(spec)
-        intent = payload.get("intent")
-        subject = payload.get("subject")
-        required_facts = payload.get("required_facts")
-        if not isinstance(intent, str) or not intent.strip():
-            return None
-        if not isinstance(subject, str) or not subject.strip():
-            return None
-        if not isinstance(required_facts, list):
-            return None
-        return KnowledgeNeedUnit(
-            need_id="",
-            step_goal=step.goal,
-            intent=intent.strip(),
-            subject=subject.strip(),
-            required_facts=[str(item).strip() for item in required_facts if str(item).strip()],
-            trace_refs=list(step.trace_refs),
+    stages: list[Stage] = []
+    for index, candidate in enumerate(stage_candidates, start=1):
+        stage_id = f"ST-{index:03d}"
+        stage = Stage(
+            stage_id=stage_id,
+            stage_name=_fallback_stage_name(candidate.heading_text, index),
+            summary=candidate.heading_text,
+            trace_refs=[candidate.heading_node_id],
+            items=_build_stage_items(candidate, stage_id=stage_id),
         )
-
-    def _build_step_payload(self, *, step_text: str, stage_candidate: StageCandidate, doc_tree: DocTree) -> dict[str, Any]:
-        spec = self._prompt_builder.build_step_goal_prompt(
-            stage_heading_text=stage_candidate.heading_text,
-            step_text=step_text,
-            doc_summary=doc_tree.summary,
-            sibling_texts=_collect_stage_sibling_texts(stage_candidate),
-        )
-        return self._generate_structured_output(spec)
-
-    def _generate_structured_output(self, spec: Any) -> dict[str, Any]:
-        result = self._client.generate_structured(
-            spec.prompt,
-            instructions=spec.instructions,
-            output_schema=spec.output_schema,
-        )
-        structured_output = result.structured_output
-        if isinstance(structured_output, dict):
-            return structured_output
-        return {}
-
-
-def build_document_outline(doc_tree: DocTree, *, normalizer: OutlineNormalizer | None = None) -> DocumentOutline:
-    artifacts = extract_outline_artifacts(doc_tree)
-    stages = _build_stage_units(artifacts.stage_candidates, doc_tree=doc_tree, normalizer=normalizer)
-    steps = _build_steps(
-        artifacts.step_candidates,
-        stages=stages,
-        stage_candidates=artifacts.stage_candidates,
-        doc_tree=doc_tree,
-        normalizer=normalizer,
-    )
-    knowledge_needs = _build_knowledge_needs(steps, doc_tree=doc_tree, normalizer=normalizer)
-    return DocumentOutline(
-        doc_id=doc_tree.doc_id,
-        stages=stages,
-        steps=steps,
-        knowledge_needs=knowledge_needs,
-    )
+        if debug_logger is not None:
+            debug_logger(
+                f"stage={stage_id} heading={candidate.heading_text!r} candidate_nodes={len(candidate.nodes)} built_items={len(stage.items)} normalize_start"
+            )
+        payload = normalizer.extract_stage(stage=stage, doc_tree=doc_tree)
+        stages.append(_apply_stage_payload(stage, payload))
+        if debug_logger is not None:
+            debug_logger(
+                f"stage={stage_id} normalize_done applied_steps={len(stages[-1].steps)} applied_contexts={len(stages[-1].contexts)}"
+            )
+    return DocumentOutline(doc_id=doc_tree.doc_id, stages=stages)
 
 
 def build_document_outlines(doc_trees: list[DocTree], *, normalizer: OutlineNormalizer | None = None) -> list[DocumentOutline]:
@@ -203,9 +227,7 @@ def build_document_outlines(doc_trees: list[DocTree], *, normalizer: OutlineNorm
 
 
 def extract_outline_artifacts(doc_tree: DocTree) -> ExtractionArtifacts:
-    stage_candidates = _extract_stage_candidates(doc_tree)
-    step_candidates = _extract_step_candidates(stage_candidates)
-    return ExtractionArtifacts(stage_candidates=stage_candidates, step_candidates=step_candidates)
+    return ExtractionArtifacts(stage_candidates=_extract_stage_candidates(doc_tree))
 
 
 def _extract_stage_candidates(doc_tree: DocTree) -> list[StageCandidate]:
@@ -213,6 +235,10 @@ def _extract_stage_candidates(doc_tree: DocTree) -> list[StageCandidate]:
     current_stage: StageCandidate | None = None
 
     for node in doc_tree.root.children:
+        if node.node_type is NodeType.HEADING and node.level == 1:
+            current_stage = None
+            continue
+
         if node.node_type is NodeType.HEADING and node.level == 2:
             current_stage = StageCandidate(
                 heading_node_id=node.node_id,
@@ -221,151 +247,292 @@ def _extract_stage_candidates(doc_tree: DocTree) -> list[StageCandidate]:
             stage_candidates.append(current_stage)
             continue
 
-        if current_stage is None:
-            continue
-
-        current_stage.nodes.append(node)
+        if current_stage is not None:
+            current_stage.nodes.append(node)
 
     return stage_candidates
 
 
-def _extract_step_candidates(stage_candidates: list[StageCandidate]) -> list[StepCandidate]:
-    step_candidates: list[StepCandidate] = []
-    for stage_candidate in stage_candidates:
-        for node in stage_candidate.nodes:
-            step_candidates.extend(_step_candidates_from_node(node, stage_candidate.heading_text))
-    return step_candidates
+def _build_stage_items(stage_candidate: StageCandidate, *, stage_id: str) -> list[Item]:
+    raw_items: list[tuple[str, str, dict[str, Any], list[str]]] = []
+    for node in stage_candidate.nodes:
+        raw_items.extend(_items_from_node(node))
 
-
-def _step_candidates_from_node(node: DocNode, stage_heading_text: str) -> list[StepCandidate]:
-    step_candidates: list[StepCandidate] = []
-
-    if node.node_type is NodeType.PARAGRAPH and node.content:
-        step_candidates.append(
-            StepCandidate(
-                stage_heading_text=stage_heading_text,
-                source_node_id=node.node_id,
-                source_text=node.content.strip(),
+    items: list[Item] = []
+    for index, (block_type, content, attrs, trace_refs) in enumerate(raw_items, start=1):
+        if not content.strip() and block_type != "table":
+            continue
+        items.append(
+            Item(
+                item_id=f"{stage_id}-IT-{index:03d}",
+                block_type=block_type,
+                content=content,
+                attrs=attrs,
+                trace_refs=trace_refs,
             )
         )
-        return step_candidates
+    return items
+
+
+def _items_from_node(node: DocNode) -> list[tuple[str, str, dict[str, Any], list[str]]]:
+    if node.node_type is NodeType.PARAGRAPH:
+        return [("paragraph", (node.content or "").strip(), {}, [node.node_id])]
 
     if node.node_type is NodeType.LIST_ITEM:
+        parts: list[str] = []
+        trace_refs = [node.node_id]
         for child in node.children:
+            trace_refs.append(child.node_id)
             if child.node_type is NodeType.PARAGRAPH and child.content:
-                step_candidates.append(
-                    StepCandidate(
-                        stage_heading_text=stage_heading_text,
-                        source_node_id=child.node_id,
-                        source_text=child.content.strip(),
-                    )
-                )
-        return step_candidates
+                parts.append(child.content.strip())
+            elif child.node_type in {NodeType.BULLET_LIST, NodeType.ORDERED_LIST, NodeType.QUOTE}:
+                nested_items = _items_from_node(child)
+                if nested_items:
+                    parts.extend(item[1] for item in nested_items if item[1].strip())
+        return [("list_item", "\n".join(part for part in parts if part), {}, trace_refs)]
 
     if node.node_type in {NodeType.BULLET_LIST, NodeType.ORDERED_LIST, NodeType.QUOTE}:
+        items: list[tuple[str, str, dict[str, Any], list[str]]] = []
         for child in node.children:
-            step_candidates.extend(_step_candidates_from_node(child, stage_heading_text))
+            items.extend(_items_from_node(child))
+        return items
 
-    return step_candidates
+    if node.node_type is NodeType.TABLE:
+        headers = list(node.attrs.get("headers", []))
+        rows = list(node.attrs.get("rows", []))
+        lines: list[str] = []
+        if headers:
+            lines.append(" | ".join(str(header) for header in headers))
+        for row in rows:
+            lines.append(" | ".join(str(cell) for cell in row))
+        return [
+            (
+                "table",
+                "\n".join(lines),
+                {
+                    "headers": headers,
+                    "rows": rows,
+                    "aligns": list(node.attrs.get("aligns", [])),
+                },
+                [node.node_id],
+            )
+        ]
+
+    if node.node_type is NodeType.CODE_BLOCK:
+        return [
+            (
+                "code_block",
+                node.content or "",
+                {"language": node.attrs.get("lang")},
+                [node.node_id],
+            )
+        ]
+
+    return [
+        (
+            "other",
+            (node.content or "").strip(),
+            dict(node.attrs),
+            [node.node_id],
+        )
+    ]
 
 
-def _build_stage_units(
-    stage_candidates: list[StageCandidate],
-    *,
-    doc_tree: DocTree,
-    normalizer: OutlineNormalizer | None,
-) -> list[StageUnit]:
-    stages: list[StageUnit] = []
-    for index, candidate in enumerate(stage_candidates, start=1):
-        stage_name = _fallback_stage_name(candidate.heading_text, index)
-        if normalizer is not None:
-            stage_name = normalizer.normalize_stage_name(heading_text=candidate.heading_text, doc_tree=doc_tree)
-        stages.append(
-            StageUnit(
-                stage_id=f"ST-{index:03d}",
-                stage_name=stage_name,
-                summary=candidate.heading_text,
-                trace_refs=[candidate.heading_node_id],
+def _apply_stage_payload(stage: Stage, payload: dict[str, Any]) -> Stage:
+    items = _apply_item_semantics(stage.items, payload.get("item_semantics"))
+    item_id_map = {item.item_id: item for item in items}
+
+    stage_name = _normalize_stage_name_value(payload.get("stage_name")) or stage.stage_name
+    stage_contexts = _build_contexts(payload.get("stage_contexts"), item_id_map=item_id_map)
+    steps = _build_steps(payload.get("steps"), stage_id=stage.stage_id, item_id_map=item_id_map)
+    step_id_map = {step.step_id: step for step in steps}
+    knowledge_needs = _build_knowledge_needs(
+        payload.get("knowledge_needs"),
+        stage_id=stage.stage_id,
+        step_id_map=step_id_map,
+        item_id_map=item_id_map,
+    )
+
+    return Stage(
+        stage_id=stage.stage_id,
+        stage_name=stage_name,
+        summary=stage.summary,
+        trace_refs=list(stage.trace_refs),
+        items=items,
+        contexts=stage_contexts,
+        steps=steps,
+        knowledge_needs=knowledge_needs,
+    )
+
+
+def _apply_item_semantics(items: list[Item], raw_item_semantics: Any) -> list[Item]:
+    if not isinstance(raw_item_semantics, list):
+        return items
+
+    item_roles: dict[str, str] = {}
+    for raw_item in raw_item_semantics:
+        if not isinstance(raw_item, dict):
+            continue
+        item_id = raw_item.get("item_id")
+        content_role = raw_item.get("content_role")
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        if not isinstance(content_role, str) or not content_role.strip():
+            continue
+        item_roles[item_id] = content_role.strip()
+
+    normalized_items: list[Item] = []
+    for item in items:
+        normalized_items.append(
+            Item(
+                item_id=item.item_id,
+                block_type=item.block_type,
+                content=item.content,
+                attrs=dict(item.attrs),
+                trace_refs=list(item.trace_refs),
+                content_role=item_roles.get(item.item_id, item.content_role),
             )
         )
-    return stages
+    return normalized_items
 
 
-def _build_steps(
-    step_candidates: list[StepCandidate],
-    *,
-    stages: list[StageUnit],
-    stage_candidates: list[StageCandidate],
-    doc_tree: DocTree,
-    normalizer: OutlineNormalizer | None,
-) -> list[Step]:
-    stage_id_by_heading = {
-        candidate.heading_text: stage.stage_id
-        for candidate, stage in zip(stage_candidates, stages, strict=False)
-    }
+def _build_contexts(raw_contexts: Any, *, item_id_map: dict[str, Item]) -> list[Context]:
+    if not isinstance(raw_contexts, list):
+        return []
+
+    contexts: list[Context] = []
+    for raw_context in raw_contexts:
+        if not isinstance(raw_context, dict):
+            continue
+        context_type = raw_context.get("context_type")
+        content = raw_context.get("content")
+        item_refs = _normalize_item_refs(raw_context.get("item_refs"), item_id_map=item_id_map)
+        if not isinstance(context_type, str) or context_type not in {
+            "expected_output",
+            "config_item",
+            "reference",
+            "note",
+        }:
+            continue
+        if not isinstance(content, str) or not content.strip():
+            continue
+        contexts.append(
+            Context(
+                context_type=context_type,
+                content=content.strip(),
+                item_refs=item_refs,
+                trace_refs=_trace_refs_for_item_refs(item_refs, item_id_map=item_id_map),
+            )
+        )
+    return contexts
+
+
+def _build_steps(raw_steps: Any, *, stage_id: str, item_id_map: dict[str, Item]) -> list[Step]:
+    if not isinstance(raw_steps, list):
+        return []
+
     steps: list[Step] = []
-    for candidate in step_candidates:
-        goal = candidate.source_text
-        info: list[StepInfo] = []
-        if normalizer is not None:
-            stage_candidate = _find_stage_candidate(stage_candidates, candidate.stage_heading_text)
-            if stage_candidate is not None:
-                goal = normalizer.normalize_step_goal(
-                    step_text=candidate.source_text,
-                    stage_candidate=stage_candidate,
-                    doc_tree=doc_tree,
-                )
-                if hasattr(normalizer, "extract_step_info"):
-                    info = normalizer.extract_step_info(
-                        step_text=candidate.source_text,
-                        stage_candidate=stage_candidate,
-                        doc_tree=doc_tree,
-                    )
+    for index, raw_step in enumerate(raw_steps, start=1):
+        if not isinstance(raw_step, dict):
+            continue
+        goal = raw_step.get("goal")
+        item_refs = _normalize_item_refs(raw_step.get("item_refs"), item_id_map=item_id_map)
+        if not isinstance(goal, str) or not goal.strip():
+            continue
+        if not item_refs:
+            continue
         steps.append(
             Step(
-                stage_id=stage_id_by_heading[candidate.stage_heading_text],
-                goal=goal,
-                info=info,
-                trace_refs=[candidate.source_node_id],
+                step_id=f"{stage_id}-SP-{index:03d}",
+                goal=goal.strip(),
+                info=_build_step_info(raw_step.get("info")),
+                item_refs=item_refs,
+                trace_refs=_trace_refs_for_item_refs(item_refs, item_id_map=item_id_map),
+                contexts=_build_contexts(raw_step.get("contexts"), item_id_map=item_id_map),
             )
         )
     return steps
 
 
-def _build_knowledge_needs(
-    steps: list[Step],
-    *,
-    doc_tree: DocTree,
-    normalizer: OutlineNormalizer | None,
-) -> list[KnowledgeNeedUnit]:
-    knowledge_needs: list[KnowledgeNeedUnit] = []
-    if normalizer is None:
-        return knowledge_needs
+def _build_step_info(raw_info: Any) -> list[StepInfo]:
+    if not isinstance(raw_info, list):
+        return []
 
-    for index, step in enumerate(steps, start=1):
-        knowledge_need = normalizer.infer_knowledge_need(step=step, doc_tree=doc_tree)
-        if knowledge_need is None:
+    info_items: list[StepInfo] = []
+    for raw_item in raw_info:
+        if not isinstance(raw_item, dict):
             continue
-        if not knowledge_need.need_id:
-            knowledge_need.need_id = f"KN-{index:03d}"
-        if not knowledge_need.trace_refs:
-            knowledge_need.trace_refs = list(step.trace_refs)
-        knowledge_needs.append(knowledge_need)
+        name = raw_item.get("name")
+        source = raw_item.get("source")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if not isinstance(source, str) or not source.strip():
+            continue
+        info_items.append(StepInfo(name=name.strip(), source=source.strip()))
+    return info_items
+
+
+def _build_knowledge_needs(
+    raw_needs: Any,
+    *,
+    stage_id: str,
+    step_id_map: dict[str, Step],
+    item_id_map: dict[str, Item],
+) -> list[KnowledgeNeed]:
+    if not isinstance(raw_needs, list):
+        return []
+
+    knowledge_needs: list[KnowledgeNeed] = []
+    for index, raw_need in enumerate(raw_needs, start=1):
+        if not isinstance(raw_need, dict):
+            continue
+        intent = raw_need.get("intent")
+        subject = raw_need.get("subject")
+        required_facts = raw_need.get("required_facts")
+        step_refs = raw_need.get("step_refs")
+        if not isinstance(intent, str) or not intent.strip():
+            continue
+        if not isinstance(subject, str) or not subject.strip():
+            continue
+        if not isinstance(required_facts, list):
+            continue
+
+        normalized_step_refs = [
+            step_ref
+            for step_ref in step_refs or []
+            if isinstance(step_ref, str) and step_ref in step_id_map
+        ]
+        trace_refs: list[str] = []
+        for step_ref in normalized_step_refs:
+            trace_refs.extend(step_id_map[step_ref].trace_refs)
+        if not normalized_step_refs:
+            stage_item_refs = _normalize_item_refs(raw_need.get("item_refs"), item_id_map=item_id_map)
+            trace_refs.extend(_trace_refs_for_item_refs(stage_item_refs, item_id_map=item_id_map))
+
+        knowledge_needs.append(
+            KnowledgeNeed(
+                need_id=f"{stage_id}-KN-{index:03d}",
+                intent=intent.strip(),
+                subject=subject.strip(),
+                required_facts=[str(item).strip() for item in required_facts if str(item).strip()],
+                step_refs=normalized_step_refs,
+                trace_refs=_dedupe(trace_refs),
+            )
+        )
     return knowledge_needs
 
 
-def _find_stage_candidate(stage_candidates: list[StageCandidate], heading_text: str) -> StageCandidate | None:
-    for candidate in stage_candidates:
-        if candidate.heading_text == heading_text:
-            return candidate
-    return None
+def _normalize_item_refs(raw_item_refs: Any, *, item_id_map: dict[str, Item]) -> list[str]:
+    if not isinstance(raw_item_refs, list):
+        return []
+    return [item_ref for item_ref in raw_item_refs if isinstance(item_ref, str) and item_ref in item_id_map]
 
 
-def _fallback_stage_name(heading_text: str, index: int) -> str:
-    normalized = "_".join(heading_text.strip().lower().split())
-    if normalized:
-        return normalized
-    return f"stage_{index:03d}"
+def _trace_refs_for_item_refs(item_refs: list[str], *, item_id_map: dict[str, Item]) -> list[str]:
+    trace_refs: list[str] = []
+    for item_ref in item_refs:
+        trace_refs.extend(item_id_map[item_ref].trace_refs)
+    return _dedupe(trace_refs)
 
 
 def _normalize_stage_name_value(value: Any) -> str:
@@ -375,40 +542,74 @@ def _normalize_stage_name_value(value: Any) -> str:
     return compact
 
 
-def _collect_stage_sibling_texts(stage_candidate: StageCandidate) -> list[str]:
-    texts: list[str] = []
-    for node in stage_candidate.nodes:
-        texts.extend(_node_candidate_texts(node))
-    return texts
+def _fallback_stage_name(heading_text: str, index: int) -> str:
+    normalized = "_".join(heading_text.strip().lower().split())
+    if normalized:
+        return normalized
+    return f"stage_{index:03d}"
 
 
-def _node_candidate_texts(node: DocNode) -> list[str]:
-    texts: list[str] = []
-    if node.node_type is NodeType.PARAGRAPH and node.content:
-        texts.append(node.content.strip())
-        return texts
-    if node.node_type is NodeType.LIST_ITEM:
-        for child in node.children:
-            if child.node_type is NodeType.PARAGRAPH and child.content:
-                texts.append(child.content.strip())
-        return texts
-    if node.node_type in {NodeType.BULLET_LIST, NodeType.ORDERED_LIST, NodeType.QUOTE}:
-        for child in node.children:
-            texts.extend(_node_candidate_texts(child))
-    return texts
+def _dedupe(values: list[str]) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        deduped.append(value)
+    return deduped
+
+
+def _validate_stage_payload(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return f"expected dict payload, got {type(payload).__name__}"
+
+    required_keys = {"stage_name", "item_semantics", "stage_contexts", "steps", "knowledge_needs"}
+    missing_keys = sorted(required_keys.difference(payload))
+    if missing_keys:
+        return "missing required keys: " + ", ".join(missing_keys)
+
+    if not isinstance(payload.get("stage_name"), str):
+        return f"stage_name must be str, got {type(payload.get('stage_name')).__name__}"
+    if not isinstance(payload.get("item_semantics"), list):
+        return f"item_semantics must be list, got {type(payload.get('item_semantics')).__name__}"
+    if not isinstance(payload.get("stage_contexts"), list):
+        return f"stage_contexts must be list, got {type(payload.get('stage_contexts')).__name__}"
+    if not isinstance(payload.get("steps"), list):
+        return f"steps must be list, got {type(payload.get('steps')).__name__}"
+    if not isinstance(payload.get("knowledge_needs"), list):
+        return f"knowledge_needs must be list, got {type(payload.get('knowledge_needs')).__name__}"
+    return None
+
+
+def _should_retry_stage_extraction(
+    result: Any,
+    payload: Any,
+    validation_error: str | None,
+) -> bool:
+    if payload is not None:
+        return False
+    if validation_error not in {None, "expected dict payload, got NoneType"}:
+        return False
+    parse_error = getattr(result, "structured_output_error", None)
+    if not parse_error:
+        return False
+    normalized_error = str(parse_error).strip().lower()
+    return normalized_error == "structured output requested but model returned empty text."
 
 
 __all__ = [
+    "Context",
     "DocumentOutline",
     "ExtractionArtifacts",
-    "KnowledgeNeedUnit",
+    "Item",
+    "KnowledgeNeed",
     "LLMOutlineNormalizer",
     "OutlineNormalizer",
     "ScenarioContext",
+    "Stage",
     "StageCandidate",
-    "StageUnit",
     "Step",
-    "StepCandidate",
     "StepInfo",
     "build_document_outline",
     "build_document_outlines",

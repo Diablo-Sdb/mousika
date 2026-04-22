@@ -8,6 +8,8 @@ from uuid import uuid4
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
+EXCLUDED_SECTION_TITLES = ("系统环境配置",)
+
 
 class NodeType(StrEnum):
     DOCUMENT = "document"
@@ -224,6 +226,26 @@ def _build_table_node(parent: DocNode, tokens: list[Token], start_index: int) ->
     return table_node, index
 
 
+def _filter_excluded_sections(nodes: list[DocNode]) -> list[DocNode]:
+    filtered: list[DocNode] = []
+    skip_level: int | None = None
+
+    for node in nodes:
+        if node.node_type is NodeType.HEADING and node.level is not None:
+            heading_text = (node.content or "").strip()
+            if any(heading_text == title or heading_text.startswith(f"{title}（") for title in EXCLUDED_SECTION_TITLES):
+                skip_level = node.level
+                continue
+            if skip_level is not None and node.level <= skip_level:
+                skip_level = None
+
+        if skip_level is not None:
+            continue
+        filtered.append(node)
+
+    return filtered
+
+
 def build_doc_tree(
     *,
     doc_id: str,
@@ -328,5 +350,13 @@ def build_doc_tree(
         doc_name=doc_name,
         doc_path=doc_path,
         summary=summary,
-        root=root,
+        root=DocNode(
+            node_id=root.node_id,
+            node_type=root.node_type,
+            content_type=root.content_type,
+            content=root.content,
+            level=root.level,
+            attrs=dict(root.attrs),
+            children=_filter_excluded_sections(root.children),
+        ),
     )

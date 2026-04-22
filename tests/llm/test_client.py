@@ -211,11 +211,13 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
         normalized_headers = {key.lower(): value for key, value in req.header_items()}
         self.assertEqual(normalized_headers["authorization"], "Bearer token-123")
         self.assertEqual(normalized_headers["chatgpt-account-id"], "acct-1")
+        self.assertEqual(normalized_headers["accept"], "text/event-stream")
         payload = json.loads(req.data.decode("utf-8"))
         self.assertEqual(payload["model"], "gpt-5.4")
         self.assertEqual(payload["instructions"], "you are helpful")
         self.assertEqual(payload["reasoning"], {"effort": "medium"})
         self.assertEqual(payload["tool_choice"], "auto")
+        self.assertTrue(payload["stream"])
 
     def test_generate_maps_instructions_output_schema_and_tool_calls(self) -> None:
         captured_payload: dict[str, object] = {}
@@ -286,6 +288,7 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
         )
 
         self.assertEqual(payload["instructions"], "be strict")
+        self.assertTrue(payload["stream"])
         self.assertEqual(payload["text"]["format"]["type"], "json_schema")
         self.assertEqual(payload["text"]["format"]["name"], "structured")
         self.assertEqual(payload["text"]["format"]["schema"], {"type": "object"})
@@ -335,6 +338,56 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
 
         self.assertIsNone(result.structured_output)
         self.assertIn("did not return valid JSON", result.structured_output_error)
+
+    def test_generate_uses_output_parsed_when_structured_text_is_missing(self) -> None:
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model="gpt-5.4"),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=lambda req, timeout: FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "output": [],
+                        "output_parsed": {"answer": "hello"},
+                        "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1},
+                    }
+                )
+            ),
+        )
+
+        result = provider.generate(
+            LLMGenerateRequest(prompt="hello", output_schema={"type": "object", "properties": {"answer": {"type": "string"}}})
+        )
+
+        self.assertEqual(result.structured_output, {"answer": "hello"})
+        self.assertIsNone(result.structured_output_error)
+
+    def test_generate_uses_message_content_parsed_when_text_is_missing(self) -> None:
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model="gpt-5.4"),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=lambda req, timeout: FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [{"type": "output_text", "parsed": {"answer": "hello"}}],
+                            }
+                        ],
+                        "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1},
+                    }
+                )
+            ),
+        )
+
+        result = provider.generate(
+            LLMGenerateRequest(prompt="hello", output_schema={"type": "object", "properties": {"answer": {"type": "string"}}})
+        )
+
+        self.assertEqual(result.structured_output, {"answer": "hello"})
+        self.assertIsNone(result.structured_output_error)
 
     def test_generate_tracks_unsupported_request_fields(self) -> None:
         provider = OpenAICodexProvider(
@@ -402,6 +455,80 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
         self.assertEqual(result.text, "hello world")
         self.assertEqual(result.finish_reason, "stop")
 
+    def test_generate_parses_sse_response_when_content_type_is_incorrect(self) -> None:
+        sse_body = "\n\n".join(
+            [
+                'data: {"type":"response.output_text.delta","delta":"hello "}',
+                'data: {"type":"response.output_text.delta","delta":"world"}',
+                'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":2,"total_tokens":4}}}',
+                'data: [DONE]',
+            ]
+        )
+
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model="gpt-5.4", stream=True),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=lambda req, timeout: FakeHTTPResponse(sse_body, content_type="application/json"),
+        )
+
+        result = provider.generate(LLMGenerateRequest(prompt="say hello"))
+
+        self.assertEqual(result.text, "hello world")
+        self.assertEqual(result.finish_reason, "stop")
+
+    def test_generate_parses_standard_sse_with_event_lines_and_empty_content_type(self) -> None:
+        sse_body = "\n".join(
+            [
+                "event: response.created",
+                'data: {"type":"response.created","response":{"status":"in_progress"}}',
+                "",
+                "event: response.output_text.delta",
+                'data: {"type":"response.output_text.delta","delta":"hello "}',
+                "",
+                "event: response.output_text.delta",
+                'data: {"type":"response.output_text.delta","delta":"world"}',
+                "",
+                "event: response.completed",
+                'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":2,"total_tokens":4}}}',
+                "",
+                "data: [DONE]",
+            ]
+        )
+
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model="gpt-5.4", stream=True),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=lambda req, timeout: FakeHTTPResponse(sse_body, content_type=""),
+        )
+
+        result = provider.generate(LLMGenerateRequest(prompt="say hello"))
+
+        self.assertEqual(result.text, "hello world")
+        self.assertEqual(result.finish_reason, "stop")
+
+    def test_generate_parses_sse_structured_output_from_completed_event(self) -> None:
+        sse_body = "\n\n".join(
+            [
+                'data: {"type":"response.output_text.done","text":"{\\"answer\\":\\"hello\\"}"}',
+                'data: {"type":"response.completed","response":{"status":"completed","output_parsed":{"answer":"hello"},"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}',
+                'data: [DONE]',
+            ]
+        )
+
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model="gpt-5.4", stream=True),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=lambda req, timeout: FakeHTTPResponse(sse_body, content_type="text/event-stream"),
+        )
+
+        result = provider.generate(
+            LLMGenerateRequest(prompt="say hello", output_schema={"type": "object", "properties": {"answer": {"type": "string"}}})
+        )
+
+        self.assertEqual(result.text, '{"answer":"hello"}')
+        self.assertEqual(result.structured_output, {"answer": "hello"})
+        self.assertIsNone(result.structured_output_error)
+
     def test_generate_returns_structured_http_error_metadata(self) -> None:
         provider = OpenAICodexProvider(
             settings=OpenAICodexSettings(model="gpt-5.4"),
@@ -451,6 +578,44 @@ class OpenAICodexProviderTestCase(unittest.TestCase):
 
         self.assertEqual(result.finish_reason, "error")
         self.assertEqual(result.error_kind, "connection")
+
+    def test_generate_returns_local_config_error_when_model_missing(self) -> None:
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model=None),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=lambda req, timeout: (_ for _ in ()).throw(AssertionError("should not call urlopen")),
+        )
+
+        result = provider.generate(LLMGenerateRequest(prompt="say hello"))
+
+        self.assertEqual(result.finish_reason, "error")
+        self.assertEqual(result.error_kind, "config")
+        self.assertIn("No model configured", result.error_message or "")
+
+    def test_default_provider_settings_use_streaming_requests(self) -> None:
+        captured_payload: dict[str, object] = {}
+
+        def fake_urlopen(req: object, timeout: float):
+            captured_payload.update(json.loads(req.data.decode("utf-8")))
+            body = "\n\n".join(
+                [
+                    'data: {"type":"response.output_text.delta","delta":"hello"}',
+                    'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}',
+                    'data: [DONE]',
+                ]
+            )
+            return FakeHTTPResponse(body, content_type="text/event-stream")
+
+        provider = OpenAICodexProvider(
+            settings=OpenAICodexSettings(model="gpt-5.4"),
+            token_getter=lambda: SimpleNamespace(access="token-123", account_id="acct-1"),
+            urlopen=fake_urlopen,
+        )
+
+        result = provider.generate(LLMGenerateRequest(prompt="say hello", instructions="be helpful"))
+
+        self.assertEqual(result.text, "hello")
+        self.assertTrue(captured_payload["stream"])
 
 
 class OpenAICodexAuthLayerTestCase(unittest.TestCase):

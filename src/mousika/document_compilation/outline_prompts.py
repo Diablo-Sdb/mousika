@@ -1,51 +1,132 @@
 from __future__ import annotations
 
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
 from mousika.llm.prompts import PromptBuilder, PromptSection, PromptSpec
 
 
 OUTLINE_INFO_SOURCES = ("input", "kb", "derived")
+OUTLINE_CONTEXT_TYPES = ("expected_output", "config_item", "reference", "note")
+OUTLINE_CONTENT_ROLES = (
+    "input",
+    "human_output",
+    "system_output",
+    "goal",
+    "reference",
+    "constraint",
+    "action",
+    "other",
+)
+TABLE_FULL_ROWS_THRESHOLD = 8
+_DEFAULT_DOMAIN_REFERENCE_PATHS = (
+    ("巨杉产品核心概念词典", Path(__file__).resolve().parents[3] / "docs" / "samples" / "巨杉产品核心概念词典.md"),
+    ("巨杉生产系统概念介绍", Path(__file__).resolve().parents[3] / "docs" / "samples" / "巨杉生产系统概念介绍.md"),
+)
 
-_STAGE_NAME_OUTPUT_SCHEMA = {
+_STAGE_OUTLINE_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "stage_name": {"type": "string"},
-    },
-    "required": ["stage_name"],
-    "additionalProperties": False,
-}
-
-_STEP_NORMALIZATION_OUTPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "goal": {"type": "string"},
-        "info": {
+        "item_semantics": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string"},
-                    "source": {"type": "string", "enum": list(OUTLINE_INFO_SOURCES)},
+                    "item_id": {"type": "string"},
+                    "content_role": {"type": "string", "enum": list(OUTLINE_CONTENT_ROLES)},
                 },
-                "required": ["name", "source"],
+                "required": ["item_id", "content_role"],
+                "additionalProperties": False,
+            },
+        },
+        "stage_contexts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "context_type": {"type": "string", "enum": list(OUTLINE_CONTEXT_TYPES)},
+                    "content": {"type": "string"},
+                    "item_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+                "required": ["context_type", "content", "item_refs"],
+                "additionalProperties": False,
+            },
+        },
+        "steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string"},
+                    "item_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "info": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "source": {"type": "string", "enum": list(OUTLINE_INFO_SOURCES)},
+                            },
+                            "required": ["name", "source"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "contexts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "context_type": {"type": "string", "enum": list(OUTLINE_CONTEXT_TYPES)},
+                                "content": {"type": "string"},
+                                "item_refs": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                            },
+                            "required": ["context_type", "content", "item_refs"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["goal", "item_refs", "info", "contexts"],
+                "additionalProperties": False,
+            },
+        },
+        "knowledge_needs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "intent": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "required_facts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "step_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "item_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+                "required": ["intent", "subject", "required_facts", "step_refs", "item_refs"],
                 "additionalProperties": False,
             },
         },
     },
-    "required": ["goal"],
-    "additionalProperties": False,
-}
-
-_KNOWLEDGE_NEED_OUTPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "intent": {"type": "string"},
-        "subject": {"type": "string"},
-        "required_facts": {
-            "type": "array",
-            "items": {"type": "string"},
-        },
-    },
-    "required": ["intent", "subject", "required_facts"],
+    "required": ["stage_name", "item_semantics", "stage_contexts", "steps", "knowledge_needs"],
     "additionalProperties": False,
 }
 
@@ -62,78 +143,123 @@ class OutlineExtractionPromptBuilder:
         self._scenario_hint = scenario_hint
         self._scenario_description = scenario_description
 
-    def build_stage_name_prompt(self, *, heading_text: str, doc_summary: str | None = None) -> PromptSpec:
-        context_sections = self._build_document_context_sections(doc_summary=doc_summary)
-        context_sections.append(PromptSection(title="Heading", content=heading_text))
-        if doc_summary:
-            context_sections.append(
-                PromptSection(title="Normalization Goal", content="只返回归一化后的阶段名，不要输出解释。")
-            )
-        return self._builder.build(
-            task=(
-                "将当前文档中的阶段标题归一化为稳定的阶段名。"
-                "优先使用稳定、可复用的运维阶段标签，而不是直接照抄原标题。"
-            ),
-            context_sections=context_sections,
-            output_schema=_STAGE_NAME_OUTPUT_SCHEMA,
-        )
-
-    def build_step_goal_prompt(
+    def build_stage_outline_prompt(
         self,
         *,
-        stage_heading_text: str,
-        step_text: str,
+        stage_summary: str,
+        items: list[object],
         doc_summary: str | None = None,
-        sibling_texts: list[str] | None = None,
     ) -> PromptSpec:
+        rendered_items = [_serialize_prompt_item(item) for item in items]
+
         context_sections = self._build_document_context_sections(doc_summary=doc_summary)
         context_sections.extend(
             [
-                PromptSection(title="Stage Heading", content=stage_heading_text),
-                PromptSection(title="Step Text", content=step_text),
+                PromptSection(title="Stage Heading", content=stage_summary),
+                PromptSection(
+                    title="Stage Items JSON",
+                    content=json.dumps(rendered_items, ensure_ascii=False, indent=2),
+                ),
+                PromptSection(
+                    title="Interpretation Order",
+                    content=(
+                        "1. First determine what each item expresses and assign a content_role.\n"
+                        "2. Then decide what the stage as a whole is mainly expressing: planning, environment, execution, validation, reference, or constraint.\n"
+                        "3. Only after semantic interpretation, decide whether to emit zero, one, or multiple steps.\n"
+                        "4. Keep stage-level contexts only when they do not naturally belong to a single step.\n"
+                        "5. Infer knowledge needs, defaulting to step-linked needs and using stage-wide needs only when shared across the stage.\n"
+                        "6. If you emit knowledge_needs.step_refs, reference emitted steps by synthetic step ids in order, using the current stage id prefix derived from item_ids, such as ST-001-SP-001."
+                    ),
+                ),
+                PromptSection(
+                    title="Stage Semantics",
+                    content=(
+                        "Classify the current stage mentally as planning, environment, execution, validation, reference, or constraint before deciding step structure. "
+                        "Do not force every stage into steps. "
+                        "Planning, environment, and reference stages may validly produce zero steps. "
+                        "Execution and validation stages usually should produce steps when the content expresses concrete operations or checks. "
+                        "Constraint stages may produce zero steps unless the text defines an explicit gating action or verification action."
+                    ),
+                ),
+                PromptSection(
+                    title="Item Role Rules",
+                    content=(
+                        "Use content_role to classify each item before building the outline. "
+                        "`input` means environment facts, current state, or given parameters. "
+                        "`human_output` means a human-produced plan, design, mapping, or target result. "
+                        "`system_output` means command output, execution result, or observed returned data. "
+                        "`goal` means an intended target state or expected result. "
+                        "`reference` means explanatory or lookup material. "
+                        "`constraint` means compatibility limits, safety rules, or boundaries. "
+                        "`action` means an operation or verification step description. "
+                        "Use `other` only when none of the roles fit."
+                    ),
+                ),
+                PromptSection(
+                    title="Step Assembly",
+                    content=(
+                        "A step must represent one complete operation goal, configuration goal, verification goal, inspection goal, or cutover goal. "
+                        "Do not split each command, config line, expected output line, or table row into separate steps. "
+                        "Prefer grouping explanatory text, commands, config edits, expected outputs, and follow-up verification into one coherent step when they describe one operational unit."
+                    ),
+                ),
+                PromptSection(
+                    title="Domain Semantics",
+                    content=(
+                        "For infrastructure and database documents, preserve domain distinctions instead of collapsing nearby terms. "
+                        "Treat topology, deployment, modeling, routing, compatibility, and capacity semantics as different meanings even when they appear in the same stage. "
+                        "For SequoiaDB terminology, follow the bundled domain references as the source of truth instead of reinterpreting nearby terms from local context."
+                    ),
+                ),
+                PromptSection(
+                    title="Table Handling",
+                    content=(
+                        "For a table item, first infer what the table is describing from headers, row_count, repeated row patterns, and either full rows or sampled rows depending on table size. "
+                        "A table may represent a planning result, an environment baseline, a configuration inventory, a validation basis, a glossary, a topology matrix, a parameter dictionary, a metadata model, or a reference mapping. "
+                        "Do not decide step structure until that semantic role is clear. "
+                        "Treat the table as one structured block, not as many standalone steps, unless it explicitly defines ordered operations. "
+                        "Glossary tables, role tables, deployment-unit tables, parameter tables, and metadata-model tables are usually authoritative reference/context, not action steps."
+                    ),
+                ),
+                PromptSection(
+                    title="Code Block Handling",
+                    content=(
+                        "Treat a code_block item as executable content, command example, configuration example, or script evidence. "
+                        "Attach it to a step when it operationally supports a nearby action or verification goal. "
+                        "Only promote a code block to its own step when it independently expresses a complete operation goal. "
+                        "Use the language and content_preview fields when distinguishing command snippets, config samples, and returned output."
+                    ),
+                ),
+                PromptSection(
+                    title="Command And Output Handling",
+                    content=(
+                        "Commands usually belong inside a step as the execution method, validation method, or evidence, not as standalone steps. "
+                        "Expected return sections, especially content introduced as expected output or returned output, should usually become `expected_output` contexts. "
+                        "When a command is followed by expected output, config changes, and re-check actions, prefer treating them as one continuous operational step."
+                    ),
+                ),
+                PromptSection(
+                    title="Grouping Hints",
+                    content=(
+                        "A paragraph, list item, table, and code block may describe one combined operational unit. "
+                        "Prefer fewer coherent steps with supporting contexts over many fragmented steps."
+                    ),
+                ),
             ]
         )
-        if sibling_texts:
-            context_sections.append(PromptSection(title="Sibling Step Candidates", content="\n".join(sibling_texts)))
-        context_sections.append(
-            PromptSection(
-                title="Normalization Goal",
-                content="将步骤改写为稳定的目标式运维动作，并只提取完成该步骤所需的最小信息项。",
-            )
-        )
         return self._builder.build(
             task=(
-                "将当前步骤归一化为稳定的、面向目标的运维动作。"
-                "提取完成或验证该步骤所必需的最小信息项，并且信息来源只能使用 input、kb、derived。"
+                "Extract a stable outline for the current stage. "
+                "Use the provided item_ids directly in item_refs only. "
+                "Do not invent item_ids. "
+                "First classify each item with content_role, then organize the outline. "
+                "A step should represent an executable, planning, or verifiable operations goal only when the stage semantics support it. "
+                "Contexts should capture supporting information such as expected output, config items, references, and notes. "
+                "Knowledge needs should primarily serve concrete steps. "
+                "When step_refs are needed, use emitted synthetic step ids in step order for the current stage, such as ST-001-SP-001."
             ),
             context_sections=context_sections,
-            output_schema=_STEP_NORMALIZATION_OUTPUT_SCHEMA,
-        )
-
-    def build_knowledge_need_prompt(
-        self,
-        *,
-        step_goal: str,
-        doc_summary: str | None = None,
-        step_info_names: list[str] | None = None,
-    ) -> PromptSpec:
-        context_sections = self._build_document_context_sections(doc_summary=doc_summary)
-        context_sections.append(PromptSection(title="Step Goal", content=step_goal))
-        if step_info_names:
-            context_sections.append(PromptSection(title="Known Info Names", content="\n".join(step_info_names)))
-        context_sections.append(
-            PromptSection(
-                title="Inference Goal",
-                content="推断支撑当前步骤本身所需的知识类别，而不是泛化为更宽泛的文档审查任务。",
-            )
-        )
-        return self._builder.build(
-            task=(
-                "推断支撑当前步骤所需的最小知识需求。"
-                "输出一个开放式的 knowledge intent，并返回支撑该知识需求所必需的事实项。"
-            ),
-            context_sections=context_sections,
-            output_schema=_KNOWLEDGE_NEED_OUTPUT_SCHEMA,
+            output_schema=_STAGE_OUTLINE_OUTPUT_SCHEMA,
         )
 
     def _build_document_context_sections(self, *, doc_summary: str | None) -> list[PromptSection]:
@@ -156,116 +282,83 @@ def build_outline_extraction_prompt_builder(
     extra_system_sections: list[PromptSection] | None = None,
     extra_developer_sections: list[PromptSection] | None = None,
 ) -> OutlineExtractionPromptBuilder:
+    system_sections = [
+        PromptSection(
+            title="Role",
+            content=(
+                "You extract operational outlines from infrastructure and database documents. "
+                "Preserve structural meaning, avoid hallucinations, and prefer stable reusable labels."
+            ),
+        ),
+        PromptSection(
+            title="Boundary",
+            content=(
+                "Do not parse markdown structure from scratch. "
+                "The stage boundary and item list are already given. "
+                "Your job is semantic interpretation, role classification, and outline normalization only."
+            ),
+        ),
+        PromptSection(
+            title="Interpretation First",
+            content=(
+                "Do not force every stage into the same action-oriented shape. "
+                "First determine what the content is expressing, then decide whether steps should exist and what role each item plays."
+            ),
+        ),
+        PromptSection(
+            title="Domain Instruction Priority",
+            content=(
+                "Treat the bundled SequoiaDB domain references as authoritative instructions for terminology and semantic disambiguation. "
+                "When the current document uses nearby but different terms, preserve the distinctions defined by those references instead of collapsing them."
+            ),
+        ),
+        PromptSection(
+            title="Step Rules",
+            content=(
+                "A step must be an actionable, planning, or verifiable operational goal. "
+                "Do not turn pure background description into a step. "
+                "Do not flatten every table cell or config line into standalone steps. "
+                "Do not flatten every command or expected output line into standalone steps. "
+                "Prefer grouping adjacent paragraph, list, table, and code block items when they describe one operation. "
+                "It is valid for a stage to have zero steps when the stage only communicates inputs, reference material, or constraints."
+            ),
+        ),
+        PromptSection(
+            title="Context Rules",
+            content=(
+                "Use contexts for expected output, config items, references, and notes that support execution. "
+                "Preserve code blocks and tables as supporting evidence when they help explain a step or the whole stage."
+            ),
+        ),
+        PromptSection(
+            title="Database Domain Heuristics",
+            content=(
+                "Do not over-convert database glossary or architecture content into steps. "
+                "Reference sections that define node roles, deployment units, parameters, topology options, metadata models, or storage patterns should usually stay as contexts unless the text explicitly instructs an operation, verification, or migration action. "
+                "When a section mixes action text with authoritative domain definitions, keep the definitions as supporting contexts instead of flattening them into procedural steps."
+            ),
+        ),
+        PromptSection(
+            title="Knowledge Need Rules",
+            content=(
+                "Knowledge needs should default to concrete step dependencies. "
+                "Only emit stage-wide needs when the need is clearly shared across the stage and cannot be naturally attached to a single step. "
+                "step_refs must use emitted synthetic step ids such as ST-001-SP-001, not item_ids and not goal text."
+            ),
+        ),
+    ]
+    system_sections.extend(_load_default_domain_reference_sections())
     builder = PromptBuilder(
-        system_sections=[
-            PromptSection(
-                title="大纲提取角色",
-                content=(
-                    "你正在协助提取 SequoiaDB 及相关组件运维文档的大纲语义。"
-                    "当前任务不是完整的文档编译流程，而是从文档中识别稳定的阶段、步骤、信息项和知识需求。"
-                    "这些结果将作为后续流程使用的结构化中间产物。"
-                ),
-            ),
-            PromptSection(
-                title="核心约束",
-                content=(
-                    "不要虚构事实、步骤、阶段、依赖关系、风险或拓扑信息。"
-                    "输出应强调稳定归一化，而不是照抄原文；当领域术语会影响语义时，必须保留其关键含义。"
-                    "保留对原文的可追溯性，但不要把原文直接当成知识结论。"
-                ),
-            ),
-            PromptSection(
-                title="任务边界",
-                content=(
-                    "当前任务只负责大纲提取，不负责最终方案生成、运行时执行决策、知识绑定或跨文档收敛。"
-                    "你需要识别文档中的阶段、运维动作、支撑动作的信息项，以及完成这些动作所需的知识类型。"
-                ),
-            ),
-            PromptSection(
-                title="运维关注点",
-                content=(
-                    "重点关注具有运维意义的内容，例如检查、验证、安装、部署、配置、修改、调整、创建、更新、"
-                    "备份、刷新、切换、回滚、故障排查等。"
-                    "不要把背景介绍、概念解释、架构说明、容量分析、静态规划说明直接当作可执行步骤，"
-                    "除非文本明确表达了需要执行或验证的动作。"
-                ),
-            ),
-            PromptSection(
-                title="阶段归一化指导",
-                content=(
-                    "在归一化阶段名时，优先使用稳定的运维阶段标签，例如："
-                    "background、planning、precheck、environment_preparation、configuration、installation、"
-                    "deployment、data_preparation、execution、verification、switch、backup、rollback、troubleshooting。"
-                    "优先选择最接近的稳定标签，而不是直接照抄原标题。"
-                ),
-            ),
-            PromptSection(
-                title="步骤归一化指导",
-                content=(
-                    "步骤必须表示一个明确的运维动作或验证目标。"
-                    "优先归一化为简洁的目标式表达，例如检查状态、配置主机、调整参数、创建节点、部署集群、"
-                    "验证健康状态、更新配置、刷新服务、切换数据路径、备份元数据、执行回滚相关操作。"
-                    "若原句冗长或噪声较多，应改写为稳定的运维目标。"
-                ),
-            ),
-            PromptSection(
-                title="信息项提取指导",
-                content=(
-                    "只提取完成或验证该步骤所必需的最小信息项。"
-                    "常见信息项包括版本、安装包、主机名、IP、端口、路径、节点角色、副本组、域、集合空间、"
-                    "集合、参数名、目标值、配置文件、脚本名、主机列表、时间范围、服务名或组件名。"
-                    "不要把普通说明性文字提取为信息项。"
-                ),
-            ),
-            PromptSection(
-                title="知识需求提取指导",
-                content=(
-                    "知识需求必须挂在某个步骤上，表示为了正确编写或执行该步骤所需要掌握的知识类型。"
-                    "knowledge intent 使用英文 snake_case，表达知识类别而不是具体动作、命令或原文摘要。"
-                    "保持中等粒度：不要过宽泛，也不要细化到具体机器、参数值、路径或脚本。"
-                    "优先回答为了完成这一步需要知道哪类知识，并尽量复用稳定领域词，"
-                    "例如 version、configuration、parameter、topology、validation、rollback、backup、"
-                    "deployment、network、storage、cluster、host、command。"
-                    "只输出一个最主要的 knowledge intent。"
-                ),
-            ),
-            PromptSection(
-                title="开放式 knowledge intent 示例",
-                content=(
-                    "步骤：确认当前版本是否支持直接升级到目标版本 -> version_compatibility\n"
-                    "步骤：配置 /etc/hosts -> host_configuration\n"
-                    "步骤：调整内核参数 -> parameter_constraint\n"
-                    "步骤：检查集群状态 -> cluster_health_validation\n"
-                    "步骤：执行回滚 -> rollback_procedure"
-                ),
-            ),
-            PromptSection(
-                title="受控字段",
-                content="允许的信息来源只有：input、kb、derived。",
-            ),
-        ],
+        system_sections=system_sections,
         developer_sections=[
             PromptSection(
-                title="输出契约",
+                title="Contract",
                 content=(
-                    "只返回符合请求 JSON Schema 的数据。"
-                    "不要使用 markdown 包裹 JSON。"
-                    "不要输出解释性文字。"
-                ),
-            ),
-            PromptSection(
-                title="归一化偏好",
-                content=(
-                    "优先使用稳定、可复用的运维标签，而不是照抄原文句子。"
-                    "当领域术语涉及 SequoiaDB 组件、角色、对象、配置项时，必须保留其关键含义。"
-                ),
-            ),
-            PromptSection(
-                title="步骤过滤规则",
-                content=(
-                    "只有当文本明确表达了运维动作、运维检查或运维验证目标时，才提取为步骤。"
-                    "纯背景、纯概念解释、纯静态表格、纯规划说明，不应直接提取为步骤，"
-                    "除非它们明确规定了必须执行的动作。"
+                    "Return strict JSON matching the schema. "
+                    "Do not wrap JSON in markdown. "
+                    "Do not emit commentary. "
+                    "item_refs must reference existing item_ids from Stage Items JSON. "
+                    "step_refs must reference emitted step ids in the form ST-001-SP-001, not item_ids and not goal text."
                 ),
             ),
         ],
@@ -284,8 +377,96 @@ def build_outline_extraction_prompt_builder(
     )
 
 
+def _serialize_prompt_item(item: object) -> dict[str, Any]:
+    item_id = getattr(item, "item_id", "")
+    block_type = getattr(item, "block_type", "")
+    content = getattr(item, "content", "")
+    attrs = getattr(item, "attrs", {})
+
+    payload: dict[str, Any] = {
+        "item_id": item_id,
+        "block_type": block_type,
+    }
+
+    if block_type == "table":
+        headers = list(attrs.get("headers", []))
+        rows = list(attrs.get("rows", []))
+        payload["headers"] = headers
+        payload["row_count"] = len(rows)
+        if len(rows) <= TABLE_FULL_ROWS_THRESHOLD:
+            payload["rows"] = rows
+            payload["table_content_mode"] = "full_rows"
+        else:
+            payload["sample_rows"] = _sample_table_rows(rows)
+            payload["table_content_mode"] = "sampled_rows"
+        payload["repeated_pattern_hint"] = _table_pattern_hint(rows)
+        payload["table_summary"] = _table_summary(headers, rows)
+        return payload
+
+    if block_type == "code_block":
+        lines = str(content).splitlines()
+        payload["language"] = attrs.get("language")
+        payload["line_count"] = len(lines)
+        payload["content_preview"] = "\n".join(lines[:8])
+        return payload
+
+    compact = str(content).strip()
+    if compact:
+        payload["content"] = compact
+    if attrs:
+        payload["attrs"] = attrs
+    return payload
+
+
+def _table_pattern_hint(rows: list[Any]) -> str:
+    widths = sorted({len(row) for row in rows if isinstance(row, list)})
+    if len(widths) == 1:
+        return f"uniform_row_width={widths[0]}"
+    return "mixed_row_width"
+
+
+def _table_summary(headers: list[Any], rows: list[Any]) -> str:
+    header_preview = ", ".join(str(header).strip() for header in headers[:6] if str(header).strip())
+    first_cells: list[str] = []
+    for row in rows[:5]:
+        if not isinstance(row, list) or not row:
+            continue
+        cell = str(row[0]).strip()
+        if cell:
+            first_cells.append(cell)
+    first_cell_preview = ", ".join(first_cells[:5])
+    parts: list[str] = []
+    if header_preview:
+        parts.append(f"headers={header_preview}")
+    if first_cell_preview:
+        parts.append(f"first_column_examples={first_cell_preview}")
+    return "; ".join(parts) if parts else "no_compact_summary"
+
+
+def _sample_table_rows(rows: list[Any]) -> list[Any]:
+    if len(rows) <= TABLE_FULL_ROWS_THRESHOLD:
+        return rows[:]
+    return rows[:3] + rows[-2:]
+
+
+@lru_cache(maxsize=1)
+def _load_default_domain_reference_sections() -> tuple[PromptSection, ...]:
+    sections: list[PromptSection] = []
+    for title, path in _DEFAULT_DOMAIN_REFERENCE_PATHS:
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if content:
+            sections.append(PromptSection(title=title, content=content))
+    return tuple(sections)
+
+
 __all__ = [
+    "OUTLINE_CONTENT_ROLES",
+    "OUTLINE_CONTEXT_TYPES",
     "OUTLINE_INFO_SOURCES",
     "OutlineExtractionPromptBuilder",
+    "TABLE_FULL_ROWS_THRESHOLD",
     "build_outline_extraction_prompt_builder",
 ]

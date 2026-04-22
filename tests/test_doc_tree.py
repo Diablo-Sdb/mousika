@@ -106,6 +106,40 @@ kubectl get pods
         ]
         self.assertEqual(len(all_node_ids), len(set(all_node_ids)))
 
+    def test_build_doc_tree_skips_xitong_huanjing_peizhi_section(self) -> None:
+        markdown = """# 概述
+概述内容
+
+# 系统环境配置（扩容机器操作）
+## 机器配置检查
+检查项A
+
+## 修改hostname
+执行hostname修改
+
+# 安装数据库
+## SequoiaDB安装
+执行安装
+"""
+
+        tree = build_doc_tree(
+            doc_id="doc-skip-section",
+            doc_name="deploy-plan.md",
+            markdown=markdown,
+        )
+
+        root_texts = [(node.node_type, node.content, node.level) for node in tree.root.children]
+        self.assertEqual(
+            root_texts,
+            [
+                (NodeType.HEADING, "概述", 1),
+                (NodeType.PARAGRAPH, "概述内容", None),
+                (NodeType.HEADING, "安装数据库", 1),
+                (NodeType.HEADING, "SequoiaDB安装", 2),
+                (NodeType.PARAGRAPH, "执行安装", None),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

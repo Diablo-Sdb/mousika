@@ -2,6 +2,7 @@ import unittest
 
 from mousika.document_compilation import (
     DocumentOutline,
+    FactField,
     LLMOutlineNormalizer,
     build_doc_tree,
     build_document_outline,
@@ -127,10 +128,6 @@ check-version.sh
             [
                 {
                     "stage_name": "precheck",
-                    "item_semantics": [
-                        {"item_id": "ST-001-IT-001", "content_role": "action"},
-                        {"item_id": "ST-001-IT-002", "content_role": "reference"},
-                    ],
                     "stage_contexts": [],
                     "steps": [
                         {
@@ -171,9 +168,7 @@ check-version.sh
         self.assertEqual(stage.summary, "Precheck")
         self.assertEqual(len(stage.items), 2)
         self.assertEqual(stage.items[0].block_type, "paragraph")
-        self.assertEqual(stage.items[0].content_role, "action")
         self.assertEqual(stage.items[1].block_type, "code_block")
-        self.assertEqual(stage.items[1].content_role, "reference")
         self.assertEqual(len(stage.steps), 1)
         self.assertEqual(stage.steps[0].step_id, "ST-001-SP-001")
         self.assertEqual(stage.steps[0].goal, "Confirm version compatibility.")
@@ -185,6 +180,29 @@ check-version.sh
         self.assertEqual(len(stage.knowledge_needs), 1)
         self.assertEqual(stage.knowledge_needs[0].step_refs, ["ST-001-SP-001"])
         self.assertEqual(stage.knowledge_needs[0].intent, "version_compatibility")
+        self.assertEqual(stage.knowledge_needs[0].required_facts, ["F-001", "F-002"])
+        self.assertEqual(
+            [
+                (fact.fact_id, fact.name, fact.source, fact.declared_by_steps, fact.required_by_needs)
+                for fact in outline.fact_fields
+            ],
+            [
+                (
+                    "F-001",
+                    "current_version",
+                    "unknown",
+                    [],
+                    ["ST-001-KN-001"],
+                ),
+                (
+                    "F-002",
+                    "target_version",
+                    "unknown",
+                    [],
+                    ["ST-001-KN-001"],
+                ),
+            ],
+        )
         self.assertEqual(len(provider.requests), 1)
 
     def test_build_document_outline_keeps_stage_level_contexts(self) -> None:
@@ -204,10 +222,6 @@ Confirm version compatibility.
             [
                 {
                     "stage_name": "precheck",
-                    "item_semantics": [
-                        {"item_id": "ST-001-IT-001", "content_role": "action"},
-                        {"item_id": "ST-001-IT-002", "content_role": "reference"},
-                    ],
                     "stage_contexts": [
                         {
                             "context_type": "reference",
@@ -252,14 +266,12 @@ Confirm version compatibility.
             [
                 {
                     "stage_name": "stage_a",
-                    "item_semantics": [{"item_id": "ST-001-IT-001", "content_role": "action"}],
                     "stage_contexts": [],
                     "steps": [{"goal": "Step A", "item_refs": ["ST-001-IT-001"], "info": [], "contexts": []}],
                     "knowledge_needs": [],
                 },
                 {
                     "stage_name": "stage_b",
-                    "item_semantics": [{"item_id": "ST-001-IT-001", "content_role": "action"}],
                     "stage_contexts": [],
                     "steps": [{"goal": "Step B", "item_refs": ["ST-001-IT-001"], "info": [], "contexts": []}],
                     "knowledge_needs": [],
@@ -273,6 +285,220 @@ Confirm version compatibility.
         self.assertEqual([outline.doc_id for outline in outlines], ["doc-a", "doc-b"])
         self.assertEqual(outlines[0].stages[0].steps[0].goal, "Step A")
         self.assertEqual(outlines[1].stages[0].steps[0].goal, "Step B")
+
+    def test_build_document_outline_builds_generic_fact_schema_from_steps_and_needs(self) -> None:
+        doc_tree = build_doc_tree(
+            doc_id="doc-facts",
+            doc_name="deploy-plan.md",
+            markdown="## Precheck\nConfirm version compatibility.\n",
+        )
+        provider = FakeStructuredProvider(
+            [
+                {
+                    "stage_name": "precheck",
+                    "stage_contexts": [],
+                    "steps": [
+                        {
+                            "goal": "Confirm version compatibility.",
+                            "item_refs": ["ST-001-IT-001"],
+                            "info": [
+                                {"name": "current_version", "source": "input"},
+                                {"name": "target_version", "source": "input"},
+                                {"name": "deployment_mode", "source": "derived"},
+                            ],
+                            "contexts": [],
+                        }
+                    ],
+                    "knowledge_needs": [
+                        {
+                            "intent": "version_compatibility",
+                            "subject": "current_to_target_version",
+                            "required_facts": [
+                                "current_version",
+                                "target_version",
+                                "compatibility_matrix_version",
+                            ],
+                            "step_refs": ["ST-001-SP-001"],
+                            "item_refs": [],
+                        }
+                    ],
+                }
+            ]
+        )
+        normalizer = LLMOutlineNormalizer(client=LLMClient(provider=provider))
+
+        outline = build_document_outline(doc_tree, normalizer=normalizer)
+
+        self.assertEqual(outline.stages[0].knowledge_needs[0].required_facts, ["F-001", "F-002", "F-004"])
+        self.assertEqual(
+            outline.fact_fields,
+            [
+                FactField(
+                    fact_id="F-001",
+                    name="current_version",
+                    source="input",
+                    declared_by_steps=["ST-001-SP-001"],
+                    required_by_needs=["ST-001-KN-001"],
+                ),
+                FactField(
+                    fact_id="F-002",
+                    name="target_version",
+                    source="input",
+                    declared_by_steps=["ST-001-SP-001"],
+                    required_by_needs=["ST-001-KN-001"],
+                ),
+                FactField(
+                    fact_id="F-003",
+                    name="deployment_mode",
+                    source="derived",
+                    declared_by_steps=["ST-001-SP-001"],
+                    required_by_needs=[],
+                ),
+                FactField(
+                    fact_id="F-004",
+                    name="compatibility_matrix_version",
+                    source="unknown",
+                    declared_by_steps=[],
+                    required_by_needs=["ST-001-KN-001"],
+                ),
+            ],
+        )
+
+    def test_build_document_outline_marks_fact_source_as_mixed_when_declared_multiple_ways(self) -> None:
+        doc_tree = build_doc_tree(
+            doc_id="doc-facts-mixed",
+            doc_name="deploy-plan.md",
+            markdown="## Precheck\nConfirm version compatibility.\n",
+        )
+        provider = FakeStructuredProvider(
+            [
+                {
+                    "stage_name": "precheck",
+                    "stage_contexts": [],
+                    "steps": [
+                        {
+                            "goal": "Collect facts.",
+                            "item_refs": ["ST-001-IT-001"],
+                            "info": [
+                                {"name": "deployment_mode", "source": "input"},
+                                {"name": "deployment_mode", "source": "derived"},
+                            ],
+                            "contexts": [],
+                        }
+                    ],
+                    "knowledge_needs": [],
+                }
+            ]
+        )
+        normalizer = LLMOutlineNormalizer(client=LLMClient(provider=provider))
+
+        outline = build_document_outline(doc_tree, normalizer=normalizer)
+
+        self.assertEqual(len(outline.fact_fields), 1)
+        self.assertEqual(outline.fact_fields[0].name, "deployment_mode")
+        self.assertEqual(outline.fact_fields[0].source, "mixed")
+
+    def test_build_document_outline_resolves_required_facts_by_fact_id(self) -> None:
+        doc_tree = build_doc_tree(
+            doc_id="doc-fact-ids",
+            doc_name="deploy-plan.md",
+            markdown="## Precheck\nConfirm version compatibility.\n",
+        )
+        provider = FakeStructuredProvider(
+            [
+                {
+                    "stage_name": "precheck",
+                    "stage_contexts": [],
+                    "steps": [
+                        {
+                            "goal": "Collect facts.",
+                            "item_refs": ["ST-001-IT-001"],
+                            "info": [
+                                {"name": "current_version", "source": "input"},
+                                {"name": "target_version", "source": "input"},
+                            ],
+                            "contexts": [],
+                        }
+                    ],
+                    "knowledge_needs": [
+                        {
+                            "intent": "version_compatibility",
+                            "subject": "current_to_target_version",
+                            "required_facts": ["F-001", "F-002"],
+                            "step_refs": ["ST-001-SP-001"],
+                            "item_refs": [],
+                        }
+                    ],
+                }
+            ]
+        )
+        normalizer = LLMOutlineNormalizer(client=LLMClient(provider=provider))
+
+        outline = build_document_outline(doc_tree, normalizer=normalizer)
+
+        self.assertEqual(
+            [(fact.fact_id, fact.name, fact.required_by_needs) for fact in outline.fact_fields],
+            [
+                ("F-001", "current_version", ["ST-001-KN-001"]),
+                ("F-002", "target_version", ["ST-001-KN-001"]),
+            ],
+        )
+
+    def test_build_document_outline_ignores_unstable_required_fact_descriptions(self) -> None:
+        doc_tree = build_doc_tree(
+            doc_id="doc-fact-descriptions",
+            doc_name="deploy-plan.md",
+            markdown="## Precheck\nConfirm version compatibility.\n",
+        )
+        provider = FakeStructuredProvider(
+            [
+                {
+                    "stage_name": "precheck",
+                    "stage_contexts": [],
+                    "steps": [
+                        {
+                            "goal": "Collect facts.",
+                            "item_refs": ["ST-001-IT-001"],
+                            "info": [{"name": "current_version", "source": "input"}],
+                            "contexts": [],
+                        }
+                    ],
+                    "knowledge_needs": [
+                        {
+                            "intent": "version_compatibility",
+                            "subject": "current_to_target_version",
+                            "required_facts": [
+                                "current_version",
+                                "the current version running in production",
+                                "F-999",
+                            ],
+                            "step_refs": ["ST-001-SP-001"],
+                            "item_refs": [],
+                        }
+                    ],
+                }
+            ]
+        )
+        normalizer = LLMOutlineNormalizer(client=LLMClient(provider=provider))
+
+        outline = build_document_outline(doc_tree, normalizer=normalizer)
+
+        self.assertEqual(
+            outline.stages[0].knowledge_needs[0].required_facts,
+            ["F-001"],
+        )
+        self.assertEqual(
+            outline.fact_fields,
+            [
+                FactField(
+                    fact_id="F-001",
+                    name="current_version",
+                    source="input",
+                    declared_by_steps=["ST-001-SP-001"],
+                    required_by_needs=["ST-001-KN-001"],
+                )
+            ],
+        )
 
     def test_build_document_outline_rejects_missing_structured_stage_output(self) -> None:
         doc_tree = build_doc_tree(
@@ -322,7 +548,6 @@ Confirm version compatibility.
                 LLMGenerationResult(
                     structured_output={
                         "stage_name": "precheck",
-                        "item_semantics": [{"item_id": "ST-001-IT-001", "content_role": "action"}],
                         "stage_contexts": [],
                         "steps": [{"goal": "Confirm version compatibility.", "item_refs": ["ST-001-IT-001"], "info": [], "contexts": []}],
                         "knowledge_needs": [],

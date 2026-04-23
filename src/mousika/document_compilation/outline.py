@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Callable, Protocol
@@ -13,6 +14,8 @@ from .outline_prompts import (
 )
 
 _MAX_STAGE_EXTRACTION_ATTEMPTS = 3
+_FACT_ID_PATTERN = re.compile(r"^F-\d{3,}$")
+_STABLE_FACT_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 
 
 @dataclass(slots=True)
@@ -26,6 +29,15 @@ class ScenarioContext:
 class StepInfo:
     name: str
     source: str
+
+
+@dataclass(slots=True)
+class FactField:
+    fact_id: str
+    name: str
+    source: str
+    declared_by_steps: list[str] = field(default_factory=list)
+    required_by_needs: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -43,7 +55,6 @@ class Item:
     content: str
     attrs: dict[str, Any] = field(default_factory=dict)
     trace_refs: list[str] = field(default_factory=list)
-    content_role: str = "other"
 
 
 @dataclass(slots=True)
@@ -82,6 +93,7 @@ class Stage:
 class DocumentOutline:
     doc_id: str
     stages: list[Stage] = field(default_factory=list)
+    fact_fields: list[FactField] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -219,7 +231,13 @@ def build_document_outline(
             debug_logger(
                 f"stage={stage_id} normalize_done applied_steps={len(stages[-1].steps)} applied_contexts={len(stages[-1].contexts)}"
             )
-    return DocumentOutline(doc_id=doc_tree.doc_id, stages=stages)
+    fact_fields = _build_fact_fields(stages)
+    _canonicalize_knowledge_need_fact_references(stages, fact_fields=fact_fields)
+    return DocumentOutline(
+        doc_id=doc_tree.doc_id,
+        stages=stages,
+        fact_fields=fact_fields,
+    )
 
 
 def build_document_outlines(doc_trees: list[DocTree], *, normalizer: OutlineNormalizer | None = None) -> list[DocumentOutline]:
@@ -339,7 +357,16 @@ def _items_from_node(node: DocNode) -> list[tuple[str, str, dict[str, Any], list
 
 
 def _apply_stage_payload(stage: Stage, payload: dict[str, Any]) -> Stage:
-    items = _apply_item_semantics(stage.items, payload.get("item_semantics"))
+    items = [
+        Item(
+            item_id=item.item_id,
+            block_type=item.block_type,
+            content=item.content,
+            attrs=dict(item.attrs),
+            trace_refs=list(item.trace_refs),
+        )
+        for item in stage.items
+    ]
     item_id_map = {item.item_id: item for item in items}
 
     stage_name = _normalize_stage_name_value(payload.get("stage_name")) or stage.stage_name
@@ -363,39 +390,6 @@ def _apply_stage_payload(stage: Stage, payload: dict[str, Any]) -> Stage:
         steps=steps,
         knowledge_needs=knowledge_needs,
     )
-
-
-def _apply_item_semantics(items: list[Item], raw_item_semantics: Any) -> list[Item]:
-    if not isinstance(raw_item_semantics, list):
-        return items
-
-    item_roles: dict[str, str] = {}
-    for raw_item in raw_item_semantics:
-        if not isinstance(raw_item, dict):
-            continue
-        item_id = raw_item.get("item_id")
-        content_role = raw_item.get("content_role")
-        if not isinstance(item_id, str) or not item_id:
-            continue
-        if not isinstance(content_role, str) or not content_role.strip():
-            continue
-        item_roles[item_id] = content_role.strip()
-
-    normalized_items: list[Item] = []
-    for item in items:
-        normalized_items.append(
-            Item(
-                item_id=item.item_id,
-                block_type=item.block_type,
-                content=item.content,
-                attrs=dict(item.attrs),
-                trace_refs=list(item.trace_refs),
-                content_role=item_roles.get(item.item_id, item.content_role),
-            )
-        )
-    return normalized_items
-
-
 def _build_contexts(raw_contexts: Any, *, item_id_map: dict[str, Item]) -> list[Context]:
     if not isinstance(raw_contexts, list):
         return []
@@ -522,6 +516,109 @@ def _build_knowledge_needs(
     return knowledge_needs
 
 
+def _build_fact_fields(stages: list[Stage]) -> list[FactField]:
+    fact_names: list[str] = []
+    fact_sources: dict[str, set[str]] = {}
+    declared_by_steps: dict[str, list[str]] = {}
+    required_by_needs: dict[str, list[str]] = {}
+    fact_ids_by_name: dict[str, str] = {}
+    fact_names_by_id: dict[str, str] = {}
+
+    def ensure_fact_name(fact_name: str) -> str:
+        fact_id = fact_ids_by_name.get(fact_name)
+        if fact_id is not None:
+            return fact_id
+        fact_names.append(fact_name)
+        fact_id = f"F-{len(fact_names):03d}"
+        fact_ids_by_name[fact_name] = fact_id
+        fact_names_by_id[fact_id] = fact_name
+        return fact_id
+
+    for stage in stages:
+        for step in stage.steps:
+            for info in step.info:
+                fact_name = info.name.strip()
+                if not fact_name:
+                    continue
+                ensure_fact_name(fact_name)
+                fact_sources.setdefault(fact_name, set()).add(info.source.strip())
+                declared_by_steps.setdefault(fact_name, []).append(step.step_id)
+        for need in stage.knowledge_needs:
+            for fact_reference in need.required_facts:
+                normalized_name = _resolve_required_fact_name(
+                    fact_reference,
+                    fact_ids_by_name=fact_ids_by_name,
+                    fact_names_by_id=fact_names_by_id,
+                )
+                if normalized_name is None:
+                    continue
+                ensure_fact_name(normalized_name)
+                required_by_needs.setdefault(normalized_name, []).append(need.need_id)
+
+    fact_fields: list[FactField] = []
+    for fact_name in fact_names:
+        fact_fields.append(
+            FactField(
+                fact_id=fact_ids_by_name[fact_name],
+                name=fact_name,
+                source=_resolve_fact_source(fact_sources.get(fact_name, set())),
+                declared_by_steps=_dedupe(declared_by_steps.get(fact_name, [])),
+                required_by_needs=_dedupe(required_by_needs.get(fact_name, [])),
+            )
+        )
+    return fact_fields
+
+
+def _resolve_fact_source(sources: set[str]) -> str:
+    normalized_sources = {source for source in sources if source}
+    if not normalized_sources:
+        return "unknown"
+    if len(normalized_sources) == 1:
+        return next(iter(normalized_sources))
+    return "mixed"
+
+
+def _canonicalize_knowledge_need_fact_references(
+    stages: list[Stage],
+    *,
+    fact_fields: list[FactField],
+) -> None:
+    fact_names_by_id = {fact.fact_id: fact.name for fact in fact_fields}
+    fact_ids_by_name = {fact.name: fact.fact_id for fact in fact_fields}
+
+    for stage in stages:
+        for need in stage.knowledge_needs:
+            canonical_references: list[str] = []
+            for fact_reference in need.required_facts:
+                normalized_name = _resolve_required_fact_name(
+                    fact_reference,
+                    fact_ids_by_name=fact_ids_by_name,
+                    fact_names_by_id=fact_names_by_id,
+                )
+                if normalized_name is None:
+                    continue
+                canonical_references.append(fact_ids_by_name.get(normalized_name, fact_reference))
+            need.required_facts = _dedupe(canonical_references)
+
+
+def _resolve_required_fact_name(
+    fact_reference: str,
+    *,
+    fact_ids_by_name: dict[str, str],
+    fact_names_by_id: dict[str, str],
+) -> str | None:
+    normalized_reference = fact_reference.strip()
+    if not normalized_reference:
+        return None
+    if _FACT_ID_PATTERN.match(normalized_reference):
+        return fact_names_by_id.get(normalized_reference)
+    if normalized_reference in fact_ids_by_name:
+        return normalized_reference
+    if _STABLE_FACT_NAME_PATTERN.match(normalized_reference):
+        return normalized_reference
+    return None
+
+
 def _normalize_item_refs(raw_item_refs: Any, *, item_id_map: dict[str, Item]) -> list[str]:
     if not isinstance(raw_item_refs, list):
         return []
@@ -564,15 +661,13 @@ def _validate_stage_payload(payload: Any) -> str | None:
     if not isinstance(payload, dict):
         return f"expected dict payload, got {type(payload).__name__}"
 
-    required_keys = {"stage_name", "item_semantics", "stage_contexts", "steps", "knowledge_needs"}
+    required_keys = {"stage_name", "stage_contexts", "steps", "knowledge_needs"}
     missing_keys = sorted(required_keys.difference(payload))
     if missing_keys:
         return "missing required keys: " + ", ".join(missing_keys)
 
     if not isinstance(payload.get("stage_name"), str):
         return f"stage_name must be str, got {type(payload.get('stage_name')).__name__}"
-    if not isinstance(payload.get("item_semantics"), list):
-        return f"item_semantics must be list, got {type(payload.get('item_semantics')).__name__}"
     if not isinstance(payload.get("stage_contexts"), list):
         return f"stage_contexts must be list, got {type(payload.get('stage_contexts')).__name__}"
     if not isinstance(payload.get("steps"), list):
@@ -602,6 +697,7 @@ __all__ = [
     "Context",
     "DocumentOutline",
     "ExtractionArtifacts",
+    "FactField",
     "Item",
     "KnowledgeNeed",
     "LLMOutlineNormalizer",

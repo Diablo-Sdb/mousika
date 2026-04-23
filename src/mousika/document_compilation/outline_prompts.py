@@ -10,16 +10,6 @@ from mousika.llm.prompts import PromptBuilder, PromptSection, PromptSpec
 
 OUTLINE_INFO_SOURCES = ("input", "kb", "derived")
 OUTLINE_CONTEXT_TYPES = ("expected_output", "config_item", "reference", "note")
-OUTLINE_CONTENT_ROLES = (
-    "input",
-    "human_output",
-    "system_output",
-    "goal",
-    "reference",
-    "constraint",
-    "action",
-    "other",
-)
 TABLE_FULL_ROWS_THRESHOLD = 8
 _DEFAULT_DOMAIN_REFERENCE_PATHS = (
     ("巨杉产品核心概念词典", Path(__file__).resolve().parents[3] / "docs" / "samples" / "巨杉产品核心概念词典.md"),
@@ -30,18 +20,6 @@ _STAGE_OUTLINE_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "stage_name": {"type": "string"},
-        "item_semantics": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "item_id": {"type": "string"},
-                    "content_role": {"type": "string", "enum": list(OUTLINE_CONTENT_ROLES)},
-                },
-                "required": ["item_id", "content_role"],
-                "additionalProperties": False,
-            },
-        },
         "stage_contexts": {
             "type": "array",
             "items": {
@@ -126,7 +104,7 @@ _STAGE_OUTLINE_OUTPUT_SCHEMA = {
             },
         },
     },
-    "required": ["stage_name", "item_semantics", "stage_contexts", "steps", "knowledge_needs"],
+    "required": ["stage_name", "stage_contexts", "steps", "knowledge_needs"],
     "additionalProperties": False,
 }
 
@@ -163,7 +141,7 @@ class OutlineExtractionPromptBuilder:
                 PromptSection(
                     title="Interpretation Order",
                     content=(
-                        "1. First determine what each item expresses and assign a content_role.\n"
+                        "1. First determine what each item is expressing before organizing the stage.\n"
                         "2. Then decide what the stage as a whole is mainly expressing: planning, environment, execution, validation, reference, or constraint.\n"
                         "3. Only after semantic interpretation, decide whether to emit zero, one, or multiple steps.\n"
                         "4. Keep stage-level contexts only when they do not naturally belong to a single step.\n"
@@ -184,15 +162,9 @@ class OutlineExtractionPromptBuilder:
                 PromptSection(
                     title="Item Role Rules",
                     content=(
-                        "Use content_role to classify each item before building the outline. "
-                        "`input` means environment facts, current state, or given parameters. "
-                        "`human_output` means a human-produced plan, design, mapping, or target result. "
-                        "`system_output` means command output, execution result, or observed returned data. "
-                        "`goal` means an intended target state or expected result. "
-                        "`reference` means explanatory or lookup material. "
-                        "`constraint` means compatibility limits, safety rules, or boundaries. "
-                        "`action` means an operation or verification step description. "
-                        "Use `other` only when none of the roles fit."
+                        "Classify each item mentally before building the outline. "
+                        "Distinguish environment facts and given parameters from explanatory reference material, compatibility constraints, intended target states, observed outputs, and concrete actions or verification instructions. "
+                        "Use that interpretation to decide whether an item should support a step, remain stage context, or stay unused."
                     ),
                 ),
                 PromptSection(
@@ -245,6 +217,17 @@ class OutlineExtractionPromptBuilder:
                         "Prefer fewer coherent steps with supporting contexts over many fragmented steps."
                     ),
                 ),
+                PromptSection(
+                    title="Fact Reference Rules",
+                    content=(
+                        "`knowledge_needs.required_facts` must contain stable fact references only. "
+                        "Whenever possible, reuse exact fact names already declared in step `info.name`. "
+                        "Do not invent a new fact name when an equivalent fact is already present in step `info.name`. "
+                        "Keep the same name across `info.name` and `required_facts` for the same fact. "
+                        "Do not put natural-language descriptions, sentences, or paraphrases into `required_facts`. "
+                        "Use a new fact name only when the needed fact is not already declared elsewhere in the same stage."
+                    ),
+                ),
             ]
         )
         return self._builder.build(
@@ -252,7 +235,7 @@ class OutlineExtractionPromptBuilder:
                 "Extract a stable outline for the current stage. "
                 "Use the provided item_ids directly in item_refs only. "
                 "Do not invent item_ids. "
-                "First classify each item with content_role, then organize the outline. "
+                "First determine what each item is expressing, then organize the outline. "
                 "A step should represent an executable, planning, or verifiable operations goal only when the stage semantics support it. "
                 "Contexts should capture supporting information such as expected output, config items, references, and notes. "
                 "Knowledge needs should primarily serve concrete steps. "
@@ -463,7 +446,6 @@ def _load_default_domain_reference_sections() -> tuple[PromptSection, ...]:
 
 
 __all__ = [
-    "OUTLINE_CONTENT_ROLES",
     "OUTLINE_CONTEXT_TYPES",
     "OUTLINE_INFO_SOURCES",
     "OutlineExtractionPromptBuilder",

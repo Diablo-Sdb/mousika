@@ -3,7 +3,6 @@ from __future__ import annotations
 import unittest
 
 from mousika.document_compilation.outline_prompts import (
-    OUTLINE_CONTENT_ROLES,
     OUTLINE_CONTEXT_TYPES,
     OUTLINE_INFO_SOURCES,
     build_outline_extraction_prompt_builder,
@@ -72,7 +71,7 @@ class PromptBuilderTestCase(unittest.TestCase):
         self.assertIn("bundled domain references as the source of truth", spec.prompt)
         self.assertEqual(
             spec.output_schema["required"],
-            ["stage_name", "item_semantics", "stage_contexts", "steps", "knowledge_needs"],
+            ["stage_name", "stage_contexts", "steps", "knowledge_needs"],
         )
 
     def test_default_builder_loads_bundled_sequoia_domain_references(self) -> None:
@@ -107,10 +106,8 @@ class PromptBuilderTestCase(unittest.TestCase):
 
         step_source_schema = spec.output_schema["properties"]["steps"]["items"]["properties"]["info"]["items"]["properties"]["source"]
         context_type_schema = spec.output_schema["properties"]["stage_contexts"]["items"]["properties"]["context_type"]
-        content_role_schema = spec.output_schema["properties"]["item_semantics"]["items"]["properties"]["content_role"]
         self.assertEqual(step_source_schema["enum"], list(OUTLINE_INFO_SOURCES))
         self.assertEqual(context_type_schema["enum"], list(OUTLINE_CONTEXT_TYPES))
-        self.assertEqual(content_role_schema["enum"], list(OUTLINE_CONTENT_ROLES))
         self.assertIn("ST-001-IT-001", spec.prompt)
         self.assertIn("code_block", spec.prompt)
         self.assertIn('"row_count": 2', spec.prompt)
@@ -123,13 +120,17 @@ class PromptBuilderTestCase(unittest.TestCase):
         self.assertIn("## Code Block Handling", spec.prompt)
         self.assertIn("## Step Assembly", spec.prompt)
         self.assertIn("## Command And Output Handling", spec.prompt)
+        self.assertIn("## Fact Reference Rules", spec.prompt)
         self.assertIn('"language": "bash"', spec.prompt)
         self.assertIn("## Item Role Rules", spec.prompt)
-        self.assertIn("First classify each item with content_role", spec.prompt)
+        self.assertIn("First determine what each item is expressing", spec.prompt)
         self.assertIn("For a table item, first infer what the table is describing", spec.prompt)
         self.assertIn("Treat a code_block item as executable content", spec.prompt)
         self.assertIn("Commands usually belong inside a step", spec.prompt)
         self.assertIn("Expected return sections", spec.prompt)
+        self.assertIn("reuse exact fact names already declared in step `info.name`", spec.prompt)
+        self.assertIn("Do not invent a new fact name", spec.prompt)
+        self.assertIn("Keep the same name across `info.name` and `required_facts`", spec.prompt)
         self.assertIn("step_refs must use emitted synthetic step ids", spec.instructions or "")
         self.assertIn("ST-001-SP-001", spec.prompt)
 

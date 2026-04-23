@@ -209,16 +209,20 @@ class CLIIntegrationTestCase(unittest.TestCase):
             fake_client = SimpleNamespace(close=lambda: None)
             fake_outline = {
                 "doc_id": "doc-1",
-                "stages": [
+                "section_overview": [
                     {
-                        "stage_id": "ST-001",
-                        "stage_name": "stage",
-                        "summary": "Stage",
-                        "trace_refs": ["node-1"],
+                        "section_id": "SEC-001",
+                        "title": "Overview",
+                    }
+                ],
+                "sections": [
+                    {
+                        "section_id": "SEC-001",
+                        "title": "Overview",
+                        "purpose": "Summarize the plan.",
                         "items": [],
-                        "contexts": [],
-                        "steps": [],
-                        "knowledge_needs": [],
+                        "requirements": [],
+                        "deliverables": [],
                     }
                 ],
             }
@@ -235,8 +239,8 @@ class CLIIntegrationTestCase(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         output = stdout.getvalue()
         self.assertIn('"doc_id": "doc-1"', output)
-        self.assertIn('"stage_id": "ST-001"', output)
-        self.assertIn('"stage_name": "stage"', output)
+        self.assertIn('"section_id": "SEC-001"', output)
+        self.assertIn('"title": "Overview"', output)
 
     def test_run_extract_outline_prints_debug_logs_when_enabled(self) -> None:
         stdout = io.StringIO()
@@ -249,16 +253,20 @@ class CLIIntegrationTestCase(unittest.TestCase):
             fake_client = SimpleNamespace(close=lambda: None)
             fake_outline = {
                 "doc_id": "doc-1",
-                "stages": [
+                "section_overview": [
                     {
-                        "stage_id": "ST-001",
-                        "stage_name": "stage",
-                        "summary": "Stage",
-                        "trace_refs": ["node-1"],
+                        "section_id": "SEC-001",
+                        "title": "Overview",
+                    }
+                ],
+                "sections": [
+                    {
+                        "section_id": "SEC-001",
+                        "title": "Overview",
+                        "purpose": "Summarize the plan.",
                         "items": [],
-                        "contexts": [],
-                        "steps": [],
-                        "knowledge_needs": [],
+                        "requirements": [],
+                        "deliverables": [],
                     }
                 ],
             }

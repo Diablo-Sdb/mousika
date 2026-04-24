@@ -57,19 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Authenticate the current OpenAI Codex environment.",
     )
 
-    compilation_parser = subparsers.add_parser(
-        "compilation",
-        help="Run document compilation stages against a Markdown document.",
-    )
-    compilation_subparsers = compilation_parser.add_subparsers(dest="compilation_command")
-
-    build_doc_tree_parser = compilation_subparsers.add_parser(
+    build_doc_tree_parser = subparsers.add_parser(
         "build-doc-tree",
         help="Build a DocTree from a Markdown file.",
     )
     _add_compilation_document_arguments(build_doc_tree_parser)
 
-    extract_outline_parser = compilation_subparsers.add_parser(
+    extract_outline_parser = subparsers.add_parser(
         "extract-outline",
         help="Extract a DocumentOutline from a Markdown file.",
     )
@@ -367,23 +361,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_path=args.config,
             timeout=args.timeout,
         )
-    if args.command == "compilation":
-        if args.compilation_command == "build-doc-tree":
-            return run_build_doc_tree(
-                args.markdown_path,
-                doc_id=args.doc_id,
-                doc_name=args.doc_name,
-            )
-        if args.compilation_command == "extract-outline":
-            return run_extract_outline(
-                args.markdown_path,
-                doc_id=args.doc_id,
-                doc_name=args.doc_name,
-                config_path=args.config,
-            )
-        compilation_parser = parser._subparsers._group_actions[0].choices["compilation"]
-        compilation_parser.print_help()
-        return 0
+    if args.command == "build-doc-tree":
+        return run_build_doc_tree(
+            args.markdown_path,
+            doc_id=args.doc_id,
+            doc_name=args.doc_name,
+        )
+    if args.command == "extract-outline":
+        return run_extract_outline(
+            args.markdown_path,
+            doc_id=args.doc_id,
+            doc_name=args.doc_name,
+            config_path=args.config,
+        )
 
     parser.print_help()
     return 0

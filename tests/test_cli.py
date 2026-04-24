@@ -79,13 +79,12 @@ class CLIIntegrationTestCase(unittest.TestCase):
             timeout=5.0,
         )
 
-    def test_main_runs_compilation_build_doc_tree_command(self) -> None:
+    def test_main_runs_build_doc_tree_command(self) -> None:
         stdout = io.StringIO()
         with patch("mousika.cli.run_build_doc_tree", return_value=0) as run_build_doc_tree:
             with redirect_stdout(stdout):
                 exit_code = cli.main(
                     [
-                        "compilation",
                         "build-doc-tree",
                         "docs/deploy-plan.md",
                         "--doc-id",
@@ -103,13 +102,12 @@ class CLIIntegrationTestCase(unittest.TestCase):
             doc_name="deploy-plan.md",
         )
 
-    def test_main_runs_compilation_extract_outline_command(self) -> None:
+    def test_main_runs_extract_outline_command(self) -> None:
         stdout = io.StringIO()
         with patch("mousika.cli.run_extract_outline", return_value=0) as run_extract_outline:
             with redirect_stdout(stdout):
                 exit_code = cli.main(
                     [
-                        "compilation",
                         "extract-outline",
                         "docs/deploy-plan.md",
                     ]
@@ -376,13 +374,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         self.assertIn("generate", stdout.getvalue())
-
-    def test_main_prints_compilation_help_without_stage_subcommand(self) -> None:
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            exit_code = cli.main(["compilation"])
-
-        self.assertEqual(exit_code, 0)
         self.assertIn("build-doc-tree", stdout.getvalue())
         self.assertIn("extract-outline", stdout.getvalue())
 

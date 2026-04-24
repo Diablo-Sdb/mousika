@@ -7,8 +7,6 @@ Mousika is a Python package for compiling human-written Markdown implementation 
 - using an OpenAI Codex-backed LLM provider for outline normalization
 - exposing the compilation steps through the `mousika` CLI
 
-The larger system goal is described in [docs/top-level-design.md](docs/top-level-design.md): compile human solution documents and shared knowledge into auditable Scenario Pack drafts, then publish reviewed packs for controlled runtime generation.
-
 ## Setup
 
 Install and sync the development environment:
@@ -114,9 +112,6 @@ uv run python -m unittest tests.llm.test_prompts
 ```text
 mousika/
 |-- docs/
-|   |-- top-level-design.md
-|   |-- document-compilation.md
-|   `-- outline-extraction-design.md
 |-- src/mousika/
 |   |-- cli.py
 |   |-- config.py

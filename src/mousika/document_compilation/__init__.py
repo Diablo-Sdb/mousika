@@ -16,6 +16,7 @@ from .outline import (
 )
 from .outline_prompts import (
     DOCUMENT_OUTLINE_OUTPUT_SCHEMA,
+    DomainKnowledge,
     OutlineExtractionPromptBuilder,
     build_outline_extraction_prompt_builder,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "ContentType",
     "Deliverable",
     "DOCUMENT_OUTLINE_OUTPUT_SCHEMA",
+    "DomainKnowledge",
     "DocumentOutline",
     "DocNode",
     "DocTree",

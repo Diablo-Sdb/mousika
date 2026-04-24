@@ -62,22 +62,16 @@ class OutlineExtractionTestCase(unittest.TestCase):
                 {
                     "sections": [
                         {
-                            "title": "Preparation",
+                            "section_id": "SEC-001",
                             "purpose": "Confirm the host baseline before deployment.",
-                            "item_refs": ["SEC-001-IT-001", "SEC-001-IT-002"],
                             "requirements": [
                                 {
-                                    "name": "target_host",
                                     "description": "Target host name or address.",
-                                    "required": True,
-                                    "item_refs": ["SEC-001-IT-001"],
                                 }
                             ],
                             "deliverables": [
                                 {
-                                    "name": "prepared_host_check",
                                     "description": "Host baseline confirmation script.",
-                                    "item_refs": ["SEC-001-IT-002"],
                                 }
                             ],
                         }
@@ -97,12 +91,12 @@ class OutlineExtractionTestCase(unittest.TestCase):
         self.assertEqual(section.purpose, "Confirm the host baseline before deployment.")
         self.assertEqual(len(section.items), 2)
         self.assertEqual(
-            [(item.requirement_id, item.name, item.required, item.section_refs) for item in section.requirements],
-            [("SEC-001-REQ-001", "target_host", True, ["SEC-001"])],
+            [(item.requirement_id, item.description) for item in section.requirements],
+            [("SEC-001-REQ-001", "Target host name or address.")],
         )
         self.assertEqual(
-            [(item.deliverable_id, item.name, item.section_refs) for item in section.deliverables],
-            [("SEC-001-DEL-001", "prepared_host_check", ["SEC-001"])],
+            [(item.deliverable_id, item.description) for item in section.deliverables],
+            [("SEC-001-DEL-001", "Host baseline confirmation script.")],
         )
 
     def test_build_document_outlines_preserves_document_isolation(self) -> None:
@@ -110,8 +104,8 @@ class OutlineExtractionTestCase(unittest.TestCase):
         doc_tree_2 = build_doc_tree(doc_id="doc-b", doc_name="b.md", markdown="## Overview\nB\n")
         provider = FakeStructuredProvider(
             [
-                {"sections": [{"title": "Overview", "purpose": "A", "item_refs": [], "requirements": [], "deliverables": []}]},
-                {"sections": [{"title": "Overview", "purpose": "B", "item_refs": [], "requirements": [], "deliverables": []}]},
+                {"sections": [{"section_id": "SEC-001", "purpose": "A", "requirements": [], "deliverables": []}]},
+                {"sections": [{"section_id": "SEC-001", "purpose": "B", "requirements": [], "deliverables": []}]},
             ]
         )
         normalizer = LLMOutlineNormalizer(client=LLMClient(provider=provider))
@@ -121,3 +115,32 @@ class OutlineExtractionTestCase(unittest.TestCase):
         self.assertEqual([outline.doc_id for outline in outlines], ["doc-a", "doc-b"])
         self.assertEqual(outlines[0].sections[0].purpose, "A")
         self.assertEqual(outlines[1].sections[0].purpose, "B")
+
+    def test_build_document_outline_matches_sections_by_section_id(self) -> None:
+        doc_tree = build_doc_tree(
+            doc_id="doc-4",
+            doc_name="plan.md",
+            markdown="## Preparation\nPrepare host.\n## Verification\nCheck result.\n",
+        )
+        provider = FakeStructuredProvider(
+            [
+                {
+                    "sections": [
+                        {"section_id": "SEC-002", "purpose": "Verify the change.", "requirements": [], "deliverables": []},
+                        {"section_id": "SEC-001", "purpose": "Prepare the host.", "requirements": [], "deliverables": []},
+                    ]
+                }
+            ]
+        )
+        normalizer = LLMOutlineNormalizer(client=LLMClient(provider=provider))
+
+        outline = build_document_outline(doc_tree, normalizer=normalizer)
+
+        self.assertEqual([(section.section_id, section.purpose) for section in outline.sections], [
+            ("SEC-001", "Prepare the host."),
+            ("SEC-002", "Verify the change."),
+        ])
+        self.assertEqual([(section.section_id, section.title) for section in outline.sections], [
+            ("SEC-001", "Preparation"),
+            ("SEC-002", "Verification"),
+        ])

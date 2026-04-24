@@ -24,20 +24,13 @@ class Item:
 @dataclass(slots=True)
 class Requirement:
     requirement_id: str
-    name: str
     description: str
-    required: bool
-    section_refs: list[str] = field(default_factory=list)
-    trace_refs: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class Deliverable:
     deliverable_id: str
-    name: str
     description: str
-    section_refs: list[str] = field(default_factory=list)
-    trace_refs: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -103,7 +96,6 @@ class LLMOutlineNormalizer:
         section_candidates: list[SectionCandidate],
     ) -> dict[str, Any]:
         spec = self._prompt_builder.build_document_outline_prompt(
-            doc_summary=doc_tree.summary,
             serialized_section_candidates=[
                 _serialize_section_candidate(candidate, index=index)
                 for index, candidate in enumerate(section_candidates, start=1)
@@ -337,19 +329,26 @@ def _apply_document_payload(
 def _build_outline_sections(raw_sections: Any, *, candidate_map: dict[str, OutlineSection]) -> list[OutlineSection]:
     if not isinstance(raw_sections, list):
         return []
-    sections: list[OutlineSection] = []
-    for index, raw_section in enumerate(raw_sections, start=1):
+    raw_sections_by_id: dict[str, dict[str, Any]] = {}
+    for raw_section in raw_sections:
         if not isinstance(raw_section, dict):
             continue
-        section_id = f"SEC-{index:03d}"
-        candidate = candidate_map.get(section_id)
-        if candidate is None:
+        raw_section_id = raw_section.get("section_id")
+        if not isinstance(raw_section_id, str):
             continue
-        item_id_map = {item.item_id: item for item in candidate.items}
-        title = str(raw_section.get("title") or candidate.title).strip() or candidate.title
+        section_id = raw_section_id.strip()
+        if section_id in candidate_map:
+            raw_sections_by_id[section_id] = raw_section
+
+    sections: list[OutlineSection] = []
+    for section_id, candidate in candidate_map.items():
+        raw_section = raw_sections_by_id.get(section_id)
+        if raw_section is None:
+            continue
+        title = candidate.title
         purpose = str(raw_section.get("purpose") or "").strip()
-        requirements = _build_section_requirements(raw_section.get("requirements"), section_id=section_id, item_id_map=item_id_map)
-        deliverables = _build_section_deliverables(raw_section.get("deliverables"), section_id=section_id, item_id_map=item_id_map)
+        requirements = _build_section_requirements(raw_section.get("requirements"), section_id=section_id)
+        deliverables = _build_section_deliverables(raw_section.get("deliverables"), section_id=section_id)
         sections.append(
             OutlineSection(
                 section_id=section_id,
@@ -367,7 +366,6 @@ def _build_section_requirements(
     raw_requirements: Any,
     *,
     section_id: str,
-    item_id_map: dict[str, Item],
 ) -> list[Requirement]:
     if not isinstance(raw_requirements, list):
         return []
@@ -375,24 +373,13 @@ def _build_section_requirements(
     for raw_requirement in raw_requirements:
         if not isinstance(raw_requirement, dict):
             continue
-        name = raw_requirement.get("name")
         description = raw_requirement.get("description")
-        required = raw_requirement.get("required")
-        if not isinstance(name, str) or not name.strip():
-            continue
         if not isinstance(description, str) or not description.strip():
             continue
-        if not isinstance(required, bool):
-            continue
-        item_refs = _normalize_item_refs(raw_requirement.get("item_refs"), item_id_map=item_id_map)
         requirements.append(
             Requirement(
                 requirement_id=f"{section_id}-REQ-{len(requirements) + 1:03d}",
-                name=name.strip(),
                 description=description.strip(),
-                required=required,
-                section_refs=[section_id],
-                trace_refs=_trace_refs_for_item_refs(item_refs, item_id_map=item_id_map),
             )
         )
     return requirements
@@ -402,7 +389,6 @@ def _build_section_deliverables(
     raw_deliverables: Any,
     *,
     section_id: str,
-    item_id_map: dict[str, Item],
 ) -> list[Deliverable]:
     if not isinstance(raw_deliverables, list):
         return []
@@ -410,20 +396,13 @@ def _build_section_deliverables(
     for raw_deliverable in raw_deliverables:
         if not isinstance(raw_deliverable, dict):
             continue
-        name = raw_deliverable.get("name")
         description = raw_deliverable.get("description")
-        if not isinstance(name, str) or not name.strip():
-            continue
         if not isinstance(description, str) or not description.strip():
             continue
-        item_refs = _normalize_item_refs(raw_deliverable.get("item_refs"), item_id_map=item_id_map)
         deliverables.append(
             Deliverable(
                 deliverable_id=f"{section_id}-DEL-{len(deliverables) + 1:03d}",
-                name=name.strip(),
                 description=description.strip(),
-                section_refs=[section_id],
-                trace_refs=_trace_refs_for_item_refs(item_refs, item_id_map=item_id_map),
             )
         )
     return deliverables
@@ -457,31 +436,13 @@ def _validate_document_payload(payload: Any) -> str | None:
         return f"expected dict payload, got {type(payload).__name__}"
     if not isinstance(payload.get("sections"), list):
         return f"sections must be list, got {type(payload.get('sections')).__name__}"
+    for index, section in enumerate(payload["sections"], start=1):
+        if not isinstance(section, dict):
+            return f"sections[{index}] must be dict, got {type(section).__name__}"
+        section_id = section.get("section_id")
+        if not isinstance(section_id, str) or not section_id.strip():
+            return f"sections[{index}].section_id must be non-empty string"
     return None
-
-
-def _normalize_item_refs(raw_item_refs: Any, *, item_id_map: dict[str, Item]) -> list[str]:
-    if not isinstance(raw_item_refs, list):
-        return []
-    return [item_ref for item_ref in raw_item_refs if isinstance(item_ref, str) and item_ref in item_id_map]
-
-
-def _trace_refs_for_item_refs(item_refs: list[str], *, item_id_map: dict[str, Item]) -> list[str]:
-    trace_refs: list[str] = []
-    for item_ref in item_refs:
-        trace_refs.extend(item_id_map[item_ref].trace_refs)
-    return _dedupe(trace_refs)
-
-
-def _dedupe(values: list[str]) -> list[str]:
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        deduped.append(value)
-    return deduped
 
 
 __all__ = [

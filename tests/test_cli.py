@@ -92,8 +92,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
                         "doc-1",
                         "--doc-name",
                         "deploy-plan.md",
-                        "--summary",
-                        "deploy summary",
                     ]
                 )
 
@@ -103,7 +101,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
             "docs/deploy-plan.md",
             doc_id="doc-1",
             doc_name="deploy-plan.md",
-            summary="deploy summary",
         )
 
     def test_main_runs_compilation_extract_outline_command(self) -> None:
@@ -115,8 +112,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
                         "compilation",
                         "extract-outline",
                         "docs/deploy-plan.md",
-                        "--summary",
-                        "deploy summary",
                     ]
                 )
 
@@ -126,7 +121,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
             "docs/deploy-plan.md",
             doc_id=None,
             doc_name=None,
-            summary="deploy summary",
             config_path=None,
         )
 
@@ -189,14 +183,13 @@ class CLIIntegrationTestCase(unittest.TestCase):
                 exit_code = cli.run_build_doc_tree(
                     str(markdown_path),
                     doc_id="doc-1",
-                    summary="deploy summary",
                 )
 
         self.assertEqual(exit_code, 0)
         output = stdout.getvalue()
         self.assertIn('"doc_id": "doc-1"', output)
         self.assertIn('"doc_name": "deploy-plan.md"', output)
-        self.assertIn('"summary": "deploy summary"', output)
+        self.assertIn('"summary": null', output)
         self.assertIn('"node_type": "document"', output)
 
     def test_run_extract_outline_prints_json(self) -> None:
@@ -233,7 +226,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
                             exit_code = cli.run_extract_outline(
                                 str(markdown_path),
                                 doc_id="doc-1",
-                                summary="deploy summary",
                             )
 
         self.assertEqual(exit_code, 0)
@@ -278,7 +270,6 @@ class CLIIntegrationTestCase(unittest.TestCase):
                                 exit_code = cli.run_extract_outline(
                                     str(markdown_path),
                                     doc_id="doc-1",
-                                    summary="deploy summary",
                                 )
 
         self.assertEqual(exit_code, 0)
@@ -300,11 +291,36 @@ class CLIIntegrationTestCase(unittest.TestCase):
                         exit_code = cli.run_extract_outline(
                             str(markdown_path),
                             doc_id="doc-1",
-                            summary="deploy summary",
                         )
 
         self.assertEqual(exit_code, 1)
         self.assertIn("Extract outline failed: no llm", stderr.getvalue())
+
+    def test_load_outline_domain_knowledge_reads_selected_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            reference_path = Path(tmp_dir) / "domain.md"
+            reference_path.write_text("Domain concept text.", encoding="utf-8")
+
+            with patch.object(
+                cli,
+                "DEFAULT_OUTLINE_DOMAIN_REFERENCE_PATHS",
+                (("Domain Concepts", reference_path), ("Missing", Path(tmp_dir) / "missing.md")),
+            ):
+                knowledge = cli._load_outline_domain_knowledge()
+
+        self.assertEqual(len(knowledge), 1)
+        self.assertEqual(knowledge[0].title, "Domain Concepts")
+        self.assertEqual(knowledge[0].content, "Domain concept text.")
+
+    def test_default_outline_domain_references_include_sequoiadb_files(self) -> None:
+        self.assertEqual(
+            [title for title, _path in cli.DEFAULT_OUTLINE_DOMAIN_REFERENCE_PATHS],
+            ["巨杉产品核心概念词典", "巨杉生产系统概念介绍"],
+        )
+        self.assertEqual(
+            [path.name for _title, path in cli.DEFAULT_OUTLINE_DOMAIN_REFERENCE_PATHS],
+            ["巨杉产品核心概念词典.md", "巨杉生产系统概念介绍.md"],
+        )
 
     def test_run_build_doc_tree_prints_error_when_markdown_file_is_missing(self) -> None:
         stderr = io.StringIO()

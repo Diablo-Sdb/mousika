@@ -17,6 +17,10 @@ from mousika.config import load_cli_config
 DEFAULT_GENERATE_INSTRUCTIONS = (
     "You are a helpful assistant. Answer the user's prompt directly and concisely."
 )
+DEFAULT_OUTLINE_DOMAIN_REFERENCE_PATHS = (
+    ("巨杉产品核心概念词典", Path(__file__).resolve().parents[2] / "docs" / "samples" / "巨杉产品核心概念词典.md"),
+    ("巨杉生产系统概念介绍", Path(__file__).resolve().parents[2] / "docs" / "samples" / "巨杉生产系统概念介绍.md"),
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,7 +82,6 @@ def _add_compilation_document_arguments(parser: argparse.ArgumentParser) -> None
     parser.add_argument("markdown_path", help="Path to the Markdown document.")
     parser.add_argument("--doc-id", help="Optional explicit document ID.")
     parser.add_argument("--doc-name", help="Optional explicit document name.")
-    parser.add_argument("--summary", help="Optional document summary.")
 
 
 def _read_markdown_document(
@@ -86,13 +89,12 @@ def _read_markdown_document(
     *,
     doc_id: str | None = None,
     doc_name: str | None = None,
-    summary: str | None = None,
-) -> tuple[str, str, str, str | None]:
+) -> tuple[str, str, str]:
     path = Path(markdown_path)
     markdown = path.read_text(encoding="utf-8")
     resolved_doc_id = doc_id or path.as_posix()
     resolved_doc_name = doc_name or path.name
-    return resolved_doc_id, resolved_doc_name, markdown, summary
+    return resolved_doc_id, resolved_doc_name, markdown
 
 
 def _to_jsonable(value: object) -> object:
@@ -120,6 +122,20 @@ def _make_outline_debug_logger() -> Callable[[str], None]:
         print(f"[mousika:outline:{timestamp}] {message}", file=sys.stderr)
 
     return _debug
+
+
+def _load_outline_domain_knowledge():
+    from mousika.document_compilation import DomainKnowledge
+
+    knowledge = []
+    for title, path in DEFAULT_OUTLINE_DOMAIN_REFERENCE_PATHS:
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if content:
+            knowledge.append(DomainKnowledge(title=title, content=content))
+    return tuple(knowledge)
 
 
 def _generate_worker(
@@ -254,22 +270,19 @@ def run_build_doc_tree(
     *,
     doc_id: str | None = None,
     doc_name: str | None = None,
-    summary: str | None = None,
 ) -> int:
     try:
         from mousika.document_compilation import build_doc_tree
 
-        resolved_doc_id, resolved_doc_name, markdown, resolved_summary = _read_markdown_document(
+        resolved_doc_id, resolved_doc_name, markdown = _read_markdown_document(
             markdown_path,
             doc_id=doc_id,
             doc_name=doc_name,
-            summary=summary,
         )
         doc_tree = build_doc_tree(
             doc_id=resolved_doc_id,
             doc_name=resolved_doc_name,
             doc_path=markdown_path,
-            summary=resolved_summary,
             markdown=markdown,
         )
     except Exception as exc:
@@ -285,21 +298,24 @@ def run_extract_outline(
     *,
     doc_id: str | None = None,
     doc_name: str | None = None,
-    summary: str | None = None,
     config_path: str | None = None,
 ) -> int:
     try:
-        from mousika.document_compilation import LLMOutlineNormalizer, build_doc_tree, build_document_outline
+        from mousika.document_compilation import (
+            LLMOutlineNormalizer,
+            build_doc_tree,
+            build_document_outline,
+            build_outline_extraction_prompt_builder,
+        )
         from mousika.llm import LLMClient
 
         debug_logger = _make_outline_debug_logger() if _outline_debug_enabled() else None
         if debug_logger is not None:
             debug_logger(f"extract_outline_start path={markdown_path!r}")
-        resolved_doc_id, resolved_doc_name, markdown, resolved_summary = _read_markdown_document(
+        resolved_doc_id, resolved_doc_name, markdown = _read_markdown_document(
             markdown_path,
             doc_id=doc_id,
             doc_name=doc_name,
-            summary=summary,
         )
         if debug_logger is not None:
             debug_logger(
@@ -309,7 +325,6 @@ def run_extract_outline(
             doc_id=resolved_doc_id,
             doc_name=resolved_doc_name,
             doc_path=markdown_path,
-            summary=resolved_summary,
             markdown=markdown,
         )
         if debug_logger is not None:
@@ -321,7 +336,10 @@ def run_extract_outline(
         client = LLMClient.from_provider_config(provider_config=config.provider)
         if debug_logger is not None:
             debug_logger("llm_client_created")
-        normalizer = LLMOutlineNormalizer(client=client, debug_logger=debug_logger)
+        prompt_builder = build_outline_extraction_prompt_builder(
+            domain_knowledge=_load_outline_domain_knowledge(),
+        )
+        normalizer = LLMOutlineNormalizer(client=client, prompt_builder=prompt_builder, debug_logger=debug_logger)
         try:
             outline = build_document_outline(doc_tree, normalizer=normalizer, debug_logger=debug_logger)
         finally:
@@ -355,14 +373,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.markdown_path,
                 doc_id=args.doc_id,
                 doc_name=args.doc_name,
-                summary=args.summary,
             )
         if args.compilation_command == "extract-outline":
             return run_extract_outline(
                 args.markdown_path,
                 doc_id=args.doc_id,
                 doc_name=args.doc_name,
-                summary=args.summary,
                 config_path=args.config,
             )
         compilation_parser = parser._subparsers._group_actions[0].choices["compilation"]

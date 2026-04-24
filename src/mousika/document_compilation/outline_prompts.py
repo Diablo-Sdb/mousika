@@ -76,7 +76,8 @@ class OutlineExtractionPromptBuilder:
                 "Role",
                 (
                     "You convert implementation document sections into a reusable document outline. "
-                    "Focus on reusable section intent, input knowledge, and concrete section outputs."
+                    "Use variables as the extraction lens: identify reusable information slots or artifacts "
+                    "that would change if the section were reused in a different scenario."
                 ),
             )
             .with_system_section(
@@ -90,24 +91,37 @@ class OutlineExtractionPromptBuilder:
             .with_system_section(
                 "Section Interpretation",
                 (
-                    "Read the section body before deciding its purpose.\n"
+                    "Ground purpose in the section body, not the heading.\n"
                     "Infer purpose from what the section is trying to make understandable, decide, prepare, produce, or verify."
+                ),
+            )
+            .with_system_section(
+                "Variable Identification",
+                (
+                    "A variable is a reusable information slot or artifact whose concrete value would plausibly differ in another reuse of this section, such as host names, counts, dates, ports, paths, naming rules, architecture choices, parameter values, domain names, judgment criteria, parameter tables, mappings, checklists, verification criteria, or specification tables.\n"
+                    "A constant is wording or syntax that would stay the same across reuse, such as product names, protocol names, fixed command keywords, or standard syntax.\n"
+                    "Describe variables as reusable slots or artifacts, not as the concrete values found in the source document.\n"
+                    "When source text frames a variable as an event, such as confirmed, specified, selected, or provided, extract the underlying reusable slot or constraint type, not the event wording or the concrete value."
                 ),
             )
             .with_system_section(
                 "Requirement Rules",
                 (
-                    "Requirements are inputs consumed by the section: facts, constraints, parameters, decisions, or assumptions that must be known before the section purpose can be achieved.\n"
-                    "A requirement is not produced by the section; it is information the section depends on or displays as already-known context.\n"
-                    "Do not treat outputs, plans, mappings, scripts, commands, decisions, statuses, results, or changed-state observations as requirements."
+                    "A variable is a requirement when its value is fixed outside this section and the section only reads, references, constrains against, or displays it, such as environment facts, externally fixed choices or constraints, naming conventions, platform conventions, global process constraints, or concrete input categories.\n"
+                    "Requirements may include values that also flow into a deliverable, as long as those values pre-exist outside this section rather than being defined by this section.\n"
+                    "Do not treat outputs, plans, mappings, scripts, commands, statuses, results, or changed-state observations as requirements.\n"
+                    "Do not treat rules, criteria, or judgment logic that this section itself defines as requirements; those belong inside the relevant deliverable."
                 ),
             )
             .with_system_section(
                 "Deliverable Rules",
                 (
-                    "Deliverables are self-contained outputs that this section must produce to fulfill its purpose.\n"
-                    "A deliverable is produced by the section for later use; it is not merely information consumed, restated, or displayed by the section.\n"
-                    "Do not treat simple descriptions, summaries, displays of facts, displays of requirements, statuses, results, or changed-state observations as deliverables."
+                    "A variable is a deliverable when its value or artifact is produced, defined, assembled, or specified by this section, such as scripts, parameter tables, mappings, checklists, verification criteria, or specification tables.\n"
+                    "If architecture choices, judgment criteria, mappings, checklists, or verification criteria are defined by this section, treat them as part of the relevant deliverable rather than as requirements.\n"
+                    "Group variables that describe the same real-world object into one item when they are only useful together. Do not collapse away fields that affect reuse, execution, validation, or downstream generation; preserve those key dimensions in the item description.\n"
+                    "Describe each deliverable as the artifact itself, not as an action like \"编辑/执行/运行\".\n"
+                    "Fold parameters, rules, criteria, expected outputs, and other implementation details into the relevant artifact's description instead of listing them as separate deliverables.\n"
+                    "Do not treat simple descriptions, summaries, displays of requirements, statuses, results, or changed-state observations as deliverables."
                 ),
             )
             .with_developer_section(

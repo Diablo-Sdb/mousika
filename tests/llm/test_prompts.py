@@ -119,7 +119,7 @@ class OutlinePromptBuilderTestCase(unittest.TestCase):
                         {
                             "item_id": "SEC-001-IT-001",
                             "block_type": "text",
-                            "content": "广州银行影像平台采用同城2+1部署架构，集群共部署15台服务器，9台属于内管域，6台属于运营域，共55个复制组。",
+                            "content": "某金融业务系统采用多中心部署架构，集群部署多台服务器，分别属于管理域和业务域，并包含多个复制组。",
                         }
                     ],
                 }
